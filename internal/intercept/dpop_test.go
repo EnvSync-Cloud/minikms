@@ -97,6 +97,39 @@ func TestOffModeIgnoresProofMetadata(t *testing.T) {
 	}
 }
 
+func TestServiceSessionAcceptsForwardedUserProof(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	userKey := newP256(t)
+	accessKey := newRSA(t)
+	token := accessToken(t, accessKey, thumbprint(t, userKey), now)
+	proof := dpopProof(t, userKey, token, "GET", "https://api.envsync.cloud/api/secrets", now)
+	checker := enforceChecker(t, accessKey, now)
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(
+		"authorization", "Bearer "+signToken(t, bearerClaims{
+			RegisteredClaims: jwt.RegisteredClaims{ID: "sess-svc", Subject: "bootstrap-admin-org-1"},
+			Org:              "org-1",
+			Role:             "admin",
+			Kind:             authn.KindService,
+		}),
+		"x-envsync-dpop", proof,
+		"x-envsync-access-token", token,
+		"x-envsync-org", "org-1",
+		"x-envsync-request-id", "req-svc",
+	))
+	link := &chain{validator: &fakeValidator{scopes: []string{"vault:read", "vault:write"}}, proofs: checker}
+	var got authn.Principal
+	_, err := link.authUnary(ctx, &pb.DecryptRequest{}, &grpc.UnaryServerInfo{FullMethod: pb.KMSService_Decrypt_FullMethodName}, func(ctx context.Context, _ any) (any, error) {
+		got, _ = authn.FromContext(ctx)
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Kind != authn.KindUser || got.ActorID != "user-1" || got.Role != "" {
+		t.Fatalf("principal = %+v", got)
+	}
+}
+
 func TestMonitorDoesNotBlock(t *testing.T) {
 	now := time.Now()
 	accessKey := newRSA(t)
