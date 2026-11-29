@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -844,26 +845,82 @@ func TestCreateOrgCABootstrapSessionOnce(t *testing.T) {
 	if _, err := client.CreateOrgCA(ctx, &pb.CreateOrgCARequest{OrgId: "org-bootstrap-1", OrgName: "Bootstrap Org"}, ggrpc.Header(&again)); err != nil {
 		t.Fatalf("second CreateOrgCA: %v", err)
 	}
-	if len(again.Get(BootstrapSessionHeader)) != 1 || again.Get(BootstrapSessionHeader)[0] != issuer.token || issuer.calls != 2 {
-		t.Fatalf("existing org did not refresh the admin session (calls=%d header=%v)", issuer.calls, again.Get(BootstrapSessionHeader))
+	if len(again.Get(BootstrapSessionHeader)) != 1 || again.Get(BootstrapSessionHeader)[0] != issuer.token || issuer.calls != 1 {
+		t.Fatalf("retry did not return the original session without minting another (calls=%d header=%v)", issuer.calls, again.Get(BootstrapSessionHeader))
+	}
+
+	issuer.used = false
+	issuer.fail = true
+	if _, err := client.CreateOrgCA(ctx, &pb.CreateOrgCARequest{OrgId: "org-bootstrap-2", OrgName: "Retry Org"}); err == nil {
+		t.Fatal("incomplete bootstrap returned success")
+	}
+	var recovered metadata.MD
+	if _, err := client.CreateOrgCA(ctx, &pb.CreateOrgCARequest{OrgId: "org-bootstrap-2", OrgName: "Retry Org"}, ggrpc.Header(&recovered)); err != nil {
+		t.Fatalf("bootstrap retry: %v", err)
+	}
+	if len(recovered.Get(BootstrapSessionHeader)) != 1 || !issuer.used {
+		t.Fatalf("retry did not finish bootstrap header=%v used=%v", recovered.Get(BootstrapSessionHeader), issuer.used)
+	}
+	callsAfter := issuer.calls
+	var third metadata.MD
+	if _, err := client.CreateOrgCA(ctx, &pb.CreateOrgCARequest{OrgId: "org-bootstrap-2", OrgName: "Retry Org"}, ggrpc.Header(&third)); err != nil {
+		t.Fatalf("third CreateOrgCA: %v", err)
+	}
+	if len(third.Get(BootstrapSessionHeader)) != 1 || third.Get(BootstrapSessionHeader)[0] != issuer.token || issuer.calls != callsAfter {
+		t.Fatalf("completed bootstrap minted another session calls=%d header=%v", issuer.calls, third.Get(BootstrapSessionHeader))
 	}
 }
 
 type fakeBootstrapIssuer struct {
-	token string
-	calls int
-	orgID string
-	role  string
+	mu     sync.Mutex
+	token  string
+	calls  int
+	orgID  string
+	role   string
+	used   bool
+	fail   bool
+	serial string
 }
 
-func (f *fakeBootstrapIssuer) IssueBootstrapSession(_ context.Context, memberID, orgID, role, certSerial string) (string, error) {
+func (f *fakeBootstrapIssuer) BootstrapGrantUsed(context.Context, string, string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.used, nil
+}
+
+func (f *fakeBootstrapIssuer) IssueBootstrapSession(ctx context.Context, memberID, orgID, role, certSerial string) (string, error) {
+	token, _, err := f.ClaimBootstrapSession(ctx, memberID, orgID, role, certSerial)
+	return token, err
+}
+
+func (f *fakeBootstrapIssuer) RecoverBootstrapSession(context.Context, string) (string, string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.used || f.token == "" {
+		return "", "", false, nil
+	}
+	return f.token, f.serial, true, nil
+}
+
+func (f *fakeBootstrapIssuer) ClaimBootstrapSession(_ context.Context, memberID, orgID, role, certSerial string) (string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls++
 	f.orgID = orgID
 	f.role = role
 	if memberID == "" || certSerial == "" {
-		return "", status.Error(codes.InvalidArgument, "missing bootstrap member")
+		return "", false, status.Error(codes.InvalidArgument, "missing bootstrap member")
 	}
-	return f.token, nil
+	if f.fail {
+		f.fail = false
+		return "", false, status.Error(codes.Unavailable, "unavailable")
+	}
+	if f.used {
+		return "", false, nil
+	}
+	f.used = true
+	f.serial = certSerial
+	return f.token, true, nil
 }
 
 func signCSRAsCA(t *testing.T, csrPEM string, parent *x509.Certificate, parentKey *ecdsa.PrivateKey) string {

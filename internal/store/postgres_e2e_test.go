@@ -8,8 +8,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"fmt"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -175,6 +178,69 @@ func TestPostgres_AuditStore(t *testing.T) {
 	}
 	if !valid {
 		t.Fatal("chain should be valid")
+	}
+}
+
+func TestPostgres_BootstrapGrantSurvivesExpiryAndRevocation(t *testing.T) {
+	store := setupPostgresStore(t)
+	ctx := context.Background()
+	entry := &auth.TokenEntry{
+		JTI:         "grant-jti-" + time.Now().Format("150405.000"),
+		SubjectHash: "bootstrap-subject",
+		JWTHash:     "jwt-hash",
+		IssuedAt:    time.Now().Add(-2 * time.Hour),
+		ExpiresAt:   time.Now().Add(-time.Hour),
+		Revoked:     true,
+		CertSerial:  "abc",
+		Scopes:      []string{"vault:read"},
+	}
+	orgGrant := "org-grant-" + uuid.NewString()
+	orgRace := "org-grant-race-" + uuid.NewString()
+	sealed := []byte("sealed-session-not-a-bearer-token")
+	claimed, err := store.ClaimBootstrapSession(ctx, orgGrant, entry, sealed)
+	if err != nil || !claimed {
+		t.Fatalf("first claim claimed=%v err=%v", claimed, err)
+	}
+	recovered, serial, found, err := store.RecoverBootstrapSession(ctx, orgGrant)
+	if err != nil || !found || string(recovered) != string(sealed) || serial != "abc" {
+		t.Fatalf("recover token=%q serial=%q found=%v err=%v", recovered, serial, found, err)
+	}
+	again, err := store.ClaimBootstrapSession(ctx, orgGrant, &auth.TokenEntry{
+		JTI: entry.JTI + "-2", SubjectHash: entry.SubjectHash, JWTHash: "other",
+		IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour),
+	}, []byte("second-sealed"))
+	if err != nil || again {
+		t.Fatalf("expired revoked grant was minted again claimed=%v err=%v", again, err)
+	}
+
+	var wins int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			ok, err := store.ClaimBootstrapSession(ctx, orgRace, &auth.TokenEntry{
+				JTI:         fmt.Sprintf("race-%d-%s", i, entry.JTI),
+				SubjectHash: "race-subject",
+				JWTHash:     "race-hash",
+				IssuedAt:    time.Now(),
+				ExpiresAt:   time.Now().Add(time.Hour),
+			}, []byte("race-sealed"))
+			if err != nil {
+				t.Errorf("race claim: %v", err)
+				return
+			}
+			if ok {
+				atomic.AddInt32(&wins, 1)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if wins != 1 {
+		t.Fatalf("concurrent claims won %d times", wins)
 	}
 }
 

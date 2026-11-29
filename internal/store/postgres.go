@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -174,6 +175,71 @@ func (s *PostgresStore) UpdateKeyStatus(ctx context.Context, keyVersionID string
 }
 
 // --- TokenRegistry interface implementation ---
+
+// ClaimBootstrapSession records the one-time org grant and its session together.
+// A revoked or expired session does not allow another grant.
+func (s *PostgresStore) ClaimBootstrapSession(ctx context.Context, orgID string, entry *auth.TokenEntry, sealedToken []byte) (bool, error) {
+	if orgID == "" || entry == nil || entry.JTI == "" || len(sealedToken) == 0 {
+		return false, fmt.Errorf("bootstrap grant is incomplete")
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var inserted string
+	err = tx.QueryRow(ctx,
+		`INSERT INTO org_bootstrap_grants (org_id, session_token, member_serial) VALUES ($1, $2, $3)
+		 ON CONFLICT (org_id) DO NOTHING
+		 RETURNING org_id`, orgID, sealedToken, entry.CertSerial).Scan(&inserted)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO token_registry (jti, subject_hash, jwt_hash, issued_at, expires_at, revoked, cert_serial, scopes)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		entry.JTI, entry.SubjectHash, entry.JWTHash, entry.IssuedAt, entry.ExpiresAt, entry.Revoked, entry.CertSerial, entry.Scopes); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// RecoverBootstrapSession returns the session committed with the grant.
+// It does not mint another session.
+func (s *PostgresStore) RecoverBootstrapSession(ctx context.Context, orgID string) ([]byte, string, bool, error) {
+	var token []byte
+	var serial *string
+	err := s.pool.QueryRow(ctx,
+		`SELECT session_token, member_serial FROM org_bootstrap_grants WHERE org_id = $1`, orgID).Scan(&token, &serial)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, "", false, nil
+	}
+	if err != nil {
+		return nil, "", false, err
+	}
+	if len(token) == 0 {
+		return nil, "", false, nil
+	}
+	memberSerial := ""
+	if serial != nil {
+		memberSerial = *serial
+	}
+	return token, memberSerial, true, nil
+}
+
+func (s *PostgresStore) BootstrapGrantUsed(ctx context.Context, orgID string) (bool, error) {
+	var used bool
+	err := s.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM org_bootstrap_grants WHERE org_id = $1)`, orgID).Scan(&used)
+	return used, err
+}
 
 func (s *PostgresStore) StoreToken(ctx context.Context, entry *auth.TokenEntry) error {
 	_, err := s.pool.Exec(ctx,

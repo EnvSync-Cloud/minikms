@@ -189,6 +189,7 @@ func main() {
 		auditLogger,
 		redisStore,
 	)
+	sessionSvc.SetOrgKeyManager(orgKeyMgr)
 
 	vaultSvc := service.NewVaultService(
 		dekManager,
@@ -239,7 +240,7 @@ func main() {
 	if mode != dpop.ModeOff {
 		proofs.Keyfunc = dpop.NewJWKS(cfg.DPoPJWKSURL).Keyfunc
 	}
-	opts = append(opts, intercept.ServerOptionsWithDPoP(auth.NewJWTValidator(pgStore), limiter, proofs)...)
+	opts = append(opts, intercept.ServerOptionsWithDPoP(auth.NewJWTValidator(pgStore), limiter, proofs, cfg.MayServePlaintext())...)
 
 	grpcServer := grpc.NewServer(opts...)
 

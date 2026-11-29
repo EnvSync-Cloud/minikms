@@ -100,7 +100,6 @@ func TestPreAuthMethodsNotRejectedByAuth(t *testing.T) {
 		healthpb.Health_Check_FullMethodName,
 		pb.SessionService_IssueSessionChallenge_FullMethodName,
 		pb.SessionService_CreateSession_FullMethodName,
-		pb.PKIService_CreateOrgCA_FullMethodName,
 	} {
 		called := false
 		_, err := c.authUnary(context.Background(), nil, &grpc.UnaryServerInfo{FullMethod: method}, func(ctx context.Context, _ any) (any, error) {

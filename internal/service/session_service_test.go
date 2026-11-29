@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/envsync-cloud/minikms/internal/audit"
 	"github.com/envsync-cloud/minikms/internal/auth"
+	"github.com/envsync-cloud/minikms/internal/keys"
 	"github.com/envsync-cloud/minikms/internal/pki"
 	"github.com/envsync-cloud/minikms/internal/pkistore"
 	"github.com/envsync-cloud/minikms/internal/store"
@@ -28,8 +30,10 @@ import (
 // --- Test mocks ---
 
 type mockTokenRegistry struct {
-	mu     sync.RWMutex
-	tokens map[string]*auth.TokenEntry
+	mu       sync.RWMutex
+	tokens   map[string]*auth.TokenEntry
+	grantOrg string
+	sealed   []byte
 }
 
 func newMockTokenRegistry() *mockTokenRegistry {
@@ -67,6 +71,34 @@ func (m *mockTokenRegistry) RevokeToken(_ context.Context, jti string) error {
 }
 
 func (m *mockTokenRegistry) CleanupExpired(_ context.Context) error { return nil }
+
+func (m *mockTokenRegistry) ClaimBootstrapSession(_ context.Context, orgID string, entry *auth.TokenEntry, sealed []byte) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.grantOrg == orgID {
+		return false, nil
+	}
+	m.grantOrg = orgID
+	m.sealed = append([]byte(nil), sealed...)
+	cp := *entry
+	m.tokens[entry.JTI] = &cp
+	return true, nil
+}
+
+func (m *mockTokenRegistry) RecoverBootstrapSession(context.Context, string) ([]byte, string, bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.grantOrg == "" {
+		return nil, "", false, nil
+	}
+	return append([]byte(nil), m.sealed...), "abc123", true, nil
+}
+
+func (m *mockTokenRegistry) BootstrapGrantUsed(context.Context, string) (bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.grantOrg != "", nil
+}
 
 type mockCertStore struct {
 	mu    sync.RWMutex
@@ -245,6 +277,26 @@ func mintTestSession(t *testing.T, svc *SessionService, key *ecdsa.PrivateKey, c
 		t.Fatalf("CreateSessionByCert: %v", err)
 	}
 	return resp
+}
+
+func TestClaimBootstrapSessionDoesNotStorePlaintext(t *testing.T) {
+	svc, registry, _, _ := setupTestSessionService(t)
+	holder := keys.NewRootKeyHolder()
+	if err := holder.Load("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"); err != nil {
+		t.Fatal(err)
+	}
+	svc.SetOrgKeyManager(keys.NewOrgKeyManager(holder))
+	token, claimed, err := svc.ClaimBootstrapSession(context.Background(), "member-1", "org-1", "admin", "abc123")
+	if err != nil || !claimed || token == "" {
+		t.Fatalf("claim claimed=%v token=%q err=%v", claimed, token, err)
+	}
+	if bytes.Contains(registry.sealed, []byte(token)) {
+		t.Fatal("bootstrap session was stored as plaintext")
+	}
+	recovered, serial, found, err := svc.RecoverBootstrapSession(context.Background(), "org-1")
+	if err != nil || !found || recovered != token || serial != "abc123" {
+		t.Fatalf("recover token match=%v serial=%q found=%v err=%v", recovered == token, serial, found, err)
+	}
 }
 
 func TestIssueBootstrapSession_AdminRole(t *testing.T) {
