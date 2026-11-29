@@ -18,6 +18,8 @@ import (
 	"github.com/envsync-cloud/minikms/internal/audit"
 	"github.com/envsync-cloud/minikms/internal/auth"
 	"github.com/envsync-cloud/minikms/internal/authn"
+	"github.com/envsync-cloud/minikms/internal/crypto"
+	"github.com/envsync-cloud/minikms/internal/keys"
 	"github.com/envsync-cloud/minikms/internal/pki"
 	"github.com/envsync-cloud/minikms/internal/pkistore"
 	"github.com/envsync-cloud/minikms/internal/store"
@@ -42,6 +44,7 @@ type SessionService struct {
 	policyStore SessionPolicyStore
 	auditLogger *audit.AuditLogger
 	challenges  store.ChallengeStore
+	orgKeyMgr   *keys.OrgKeyManager
 }
 
 func NewSessionService(
@@ -475,6 +478,44 @@ func GenerateNonce() ([]byte, error) {
 
 // IssueBootstrapSession issues a session for a managed member whose private key
 // stays on the server. It is not exposed as an RPC.
+// SetOrgKeyManager seals the stored bootstrap session with the organization key.
+// The root key stays outside PostgreSQL.
+func (s *SessionService) SetOrgKeyManager(manager *keys.OrgKeyManager) {
+	s.orgKeyMgr = manager
+}
+
+func (s *SessionService) sealBootstrapSession(orgID, token string) ([]byte, error) {
+	if s.orgKeyMgr == nil {
+		return nil, NewDomainError(ErrorFailedPrecondition, "bootstrap session sealing is not initialized", nil)
+	}
+	orgKey, err := s.orgKeyMgr.DeriveOrgKey(orgID)
+	if err != nil {
+		return nil, internalError("failed to derive organization key", err)
+	}
+	defer crypto.ZeroizeBytes(orgKey)
+	sealed, err := crypto.Encrypt(orgKey, []byte(token), []byte("bootstrap-session:"+orgID))
+	if err != nil {
+		return nil, internalError("failed to seal bootstrap session", err)
+	}
+	return sealed, nil
+}
+
+func (s *SessionService) openBootstrapSession(orgID string, sealed []byte) (string, error) {
+	if s.orgKeyMgr == nil {
+		return "", NewDomainError(ErrorFailedPrecondition, "bootstrap session sealing is not initialized", nil)
+	}
+	orgKey, err := s.orgKeyMgr.DeriveOrgKey(orgID)
+	if err != nil {
+		return "", internalError("failed to derive organization key", err)
+	}
+	defer crypto.ZeroizeBytes(orgKey)
+	plain, err := crypto.Decrypt(orgKey, sealed, []byte("bootstrap-session:"+orgID))
+	if err != nil {
+		return "", internalError("failed to open bootstrap session", err)
+	}
+	return string(plain), nil
+}
+
 // BootstrapGrantUsed reports a durable bootstrap grant. Expiry and revocation do not clear it.
 func (s *SessionService) BootstrapGrantUsed(ctx context.Context, _, orgID string) (bool, error) {
 	if orgID == "" {
@@ -499,7 +540,7 @@ func (s *SessionService) ClaimBootstrapSession(ctx context.Context, memberID, or
 		return "", false, invalidArgument("bootstrap session fields are required")
 	}
 	claimer, ok := s.registry.(interface {
-		ClaimBootstrapSession(context.Context, string, *auth.TokenEntry, string) (bool, error)
+		ClaimBootstrapSession(context.Context, string, *auth.TokenEntry, []byte) (bool, error)
 	})
 	if !ok {
 		return "", false, internalError("bootstrap grant store is not configured", nil)
@@ -534,6 +575,10 @@ func (s *SessionService) ClaimBootstrapSession(ctx context.Context, memberID, or
 	if err != nil {
 		return "", false, internalError("failed to sign session token", err)
 	}
+	sealed, err := s.sealBootstrapSession(orgID, signed)
+	if err != nil {
+		return "", false, err
+	}
 	entry := &auth.TokenEntry{
 		JTI:         jti,
 		SubjectHash: auth.HashSubject(memberID),
@@ -543,7 +588,7 @@ func (s *SessionService) ClaimBootstrapSession(ctx context.Context, memberID, or
 		CertSerial:  certSerial,
 		Scopes:      scopes,
 	}
-	claimed, err := claimer.ClaimBootstrapSession(ctx, orgID, entry, signed)
+	claimed, err := claimer.ClaimBootstrapSession(ctx, orgID, entry, sealed)
 	if err != nil {
 		return "", false, internalError("failed to store bootstrap grant", err)
 	}
@@ -561,16 +606,23 @@ func (s *SessionService) RecoverBootstrapSession(ctx context.Context, orgID stri
 		return "", "", false, invalidArgument("org_id is required")
 	}
 	recovery, ok := s.registry.(interface {
-		RecoverBootstrapSession(context.Context, string) (string, string, bool, error)
+		RecoverBootstrapSession(context.Context, string) ([]byte, string, bool, error)
 	})
 	if !ok {
 		return "", "", false, nil
 	}
-	token, serial, found, err := recovery.RecoverBootstrapSession(ctx, orgID)
+	sealed, serial, found, err := recovery.RecoverBootstrapSession(ctx, orgID)
 	if err != nil {
 		return "", "", false, internalError("failed to read bootstrap session", err)
 	}
-	return token, serial, found, nil
+	if !found {
+		return "", "", false, nil
+	}
+	token, err := s.openBootstrapSession(orgID, sealed)
+	if err != nil {
+		return "", "", false, err
+	}
+	return token, serial, true, nil
 }
 
 func (s *SessionService) IssueBootstrapSession(ctx context.Context, memberID, orgID, role, certSerial string) (string, error) {

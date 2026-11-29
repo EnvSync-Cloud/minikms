@@ -3,12 +3,25 @@ BEGIN;
 CREATE TABLE IF NOT EXISTS org_bootstrap_grants (
     org_id        TEXT PRIMARY KEY,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    session_token TEXT,
+    session_token BYTEA,
     member_serial TEXT
 );
 
-ALTER TABLE org_bootstrap_grants ADD COLUMN IF NOT EXISTS session_token TEXT;
 ALTER TABLE org_bootstrap_grants ADD COLUMN IF NOT EXISTS member_serial TEXT;
+
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_name = 'org_bootstrap_grants'
+          AND column_name = 'session_token'
+          AND udt_name = 'text'
+    ) THEN
+        ALTER TABLE org_bootstrap_grants DROP COLUMN session_token;
+    END IF;
+END $$;
+
+ALTER TABLE org_bootstrap_grants ADD COLUMN IF NOT EXISTS session_token BYTEA;
 
 -- Record organizations whose admin bootstrap already finished.
 -- A stored session token or a session_created audit for the bootstrap admin is that evidence.

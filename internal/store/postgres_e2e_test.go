@@ -196,18 +196,19 @@ func TestPostgres_BootstrapGrantSurvivesExpiryAndRevocation(t *testing.T) {
 	}
 	orgGrant := "org-grant-" + uuid.NewString()
 	orgRace := "org-grant-race-" + uuid.NewString()
-	claimed, err := store.ClaimBootstrapSession(ctx, orgGrant, entry, "stored-session-token")
+	sealed := []byte("sealed-session-not-a-bearer-token")
+	claimed, err := store.ClaimBootstrapSession(ctx, orgGrant, entry, sealed)
 	if err != nil || !claimed {
 		t.Fatalf("first claim claimed=%v err=%v", claimed, err)
 	}
 	recovered, serial, found, err := store.RecoverBootstrapSession(ctx, orgGrant)
-	if err != nil || !found || recovered != "stored-session-token" || serial != "abc" {
+	if err != nil || !found || string(recovered) != string(sealed) || serial != "abc" {
 		t.Fatalf("recover token=%q serial=%q found=%v err=%v", recovered, serial, found, err)
 	}
 	again, err := store.ClaimBootstrapSession(ctx, orgGrant, &auth.TokenEntry{
 		JTI: entry.JTI + "-2", SubjectHash: entry.SubjectHash, JWTHash: "other",
 		IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour),
-	}, "second-token")
+	}, []byte("second-sealed"))
 	if err != nil || again {
 		t.Fatalf("expired revoked grant was minted again claimed=%v err=%v", again, err)
 	}
@@ -226,7 +227,7 @@ func TestPostgres_BootstrapGrantSurvivesExpiryAndRevocation(t *testing.T) {
 				JWTHash:     "race-hash",
 				IssuedAt:    time.Now(),
 				ExpiresAt:   time.Now().Add(time.Hour),
-			}, "race-token")
+			}, []byte("race-sealed"))
 			if err != nil {
 				t.Errorf("race claim: %v", err)
 				return

@@ -189,6 +189,7 @@ func main() {
 		auditLogger,
 		redisStore,
 	)
+	sessionSvc.SetOrgKeyManager(orgKeyMgr)
 
 	vaultSvc := service.NewVaultService(
 		dekManager,
