@@ -847,6 +847,27 @@ func TestCreateOrgCABootstrapSessionOnce(t *testing.T) {
 	if len(again.Get(BootstrapSessionHeader)) != 0 || issuer.calls != 1 {
 		t.Fatalf("existing org minted another admin session (calls=%d header=%v)", issuer.calls, again.Get(BootstrapSessionHeader))
 	}
+
+	issuer.used = false
+	issuer.fail = true
+	if _, err := client.CreateOrgCA(ctx, &pb.CreateOrgCARequest{OrgId: "org-bootstrap-2", OrgName: "Retry Org"}); err == nil {
+		t.Fatal("incomplete bootstrap returned success")
+	}
+	var recovered metadata.MD
+	if _, err := client.CreateOrgCA(ctx, &pb.CreateOrgCARequest{OrgId: "org-bootstrap-2", OrgName: "Retry Org"}, ggrpc.Header(&recovered)); err != nil {
+		t.Fatalf("bootstrap retry: %v", err)
+	}
+	if len(recovered.Get(BootstrapSessionHeader)) != 1 || !issuer.used {
+		t.Fatalf("retry did not finish bootstrap header=%v used=%v", recovered.Get(BootstrapSessionHeader), issuer.used)
+	}
+	callsAfter := issuer.calls
+	var third metadata.MD
+	if _, err := client.CreateOrgCA(ctx, &pb.CreateOrgCARequest{OrgId: "org-bootstrap-2", OrgName: "Retry Org"}, ggrpc.Header(&third)); err != nil {
+		t.Fatalf("third CreateOrgCA: %v", err)
+	}
+	if len(third.Get(BootstrapSessionHeader)) != 0 || issuer.calls != callsAfter {
+		t.Fatalf("completed bootstrap minted another session calls=%d header=%v", issuer.calls, third.Get(BootstrapSessionHeader))
+	}
 }
 
 type fakeBootstrapIssuer struct {
@@ -854,6 +875,12 @@ type fakeBootstrapIssuer struct {
 	calls int
 	orgID string
 	role  string
+	used  bool
+	fail  bool
+}
+
+func (f *fakeBootstrapIssuer) BootstrapGrantUsed(context.Context, string, string) (bool, error) {
+	return f.used, nil
 }
 
 func (f *fakeBootstrapIssuer) IssueBootstrapSession(_ context.Context, memberID, orgID, role, certSerial string) (string, error) {
@@ -863,6 +890,11 @@ func (f *fakeBootstrapIssuer) IssueBootstrapSession(_ context.Context, memberID,
 	if memberID == "" || certSerial == "" {
 		return "", status.Error(codes.InvalidArgument, "missing bootstrap member")
 	}
+	if f.fail {
+		f.fail = false
+		return "", status.Error(codes.Unavailable, "unavailable")
+	}
+	f.used = true
 	return f.token, nil
 }
 

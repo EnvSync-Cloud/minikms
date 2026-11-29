@@ -44,8 +44,13 @@ func ServerOptions(validator TokenValidator, limiter Limiter) []grpc.ServerOptio
 
 // ServerOptionsWithDPoP installs the forwarded-proof check after session auth.
 // A nil checker leaves session auth unchanged.
-func ServerOptionsWithDPoP(validator TokenValidator, limiter Limiter, proofs *dpop.Checker) []grpc.ServerOption {
-	return serverOptions(&chain{validator: validator, limiter: limiter, proofs: proofs})
+func ServerOptionsWithDPoP(validator TokenValidator, limiter Limiter, proofs *dpop.Checker, allowPlaintextBootstrap bool) []grpc.ServerOption {
+	return serverOptions(&chain{
+		validator:               validator,
+		limiter:                 limiter,
+		proofs:                  proofs,
+		allowPlaintextBootstrap: allowPlaintextBootstrap,
+	})
 }
 
 const defaultServiceClientCN = "envsync-api"
@@ -61,10 +66,11 @@ func serverOptions(c *chain) []grpc.ServerOption {
 }
 
 type chain struct {
-	validator       TokenValidator
-	limiter         Limiter
-	proofs          *dpop.Checker
-	serviceClientCN string
+	validator               TokenValidator
+	limiter                 Limiter
+	proofs                  *dpop.Checker
+	serviceClientCN         string
+	allowPlaintextBootstrap bool
 }
 
 // bearerClaims accepts auth.Claims (org_id) and session tokens (org).
@@ -165,10 +171,10 @@ func (c *chain) authenticate(ctx context.Context, fullMethod string) (context.Co
 		if name == "" {
 			name = defaultServiceClientCN
 		}
-		if !verifiedServiceClient(ctx, name) {
-			return nil, status.Error(codes.Unauthenticated, "unauthenticated")
+		if verifiedServiceClient(ctx, name) || (c.allowPlaintextBootstrap && !peerHasTLS(ctx)) {
+			return ctx, nil
 		}
-		return ctx, nil
+		return nil, status.Error(codes.Unauthenticated, "unauthenticated")
 	}
 	if isPreAuth(fullMethod) {
 		return ctx, nil
@@ -222,6 +228,15 @@ func bearerToken(ctx context.Context) (string, error) {
 		return "", errors.New("empty authorization")
 	}
 	return token, nil
+}
+
+func peerHasTLS(ctx context.Context) bool {
+	caller, ok := peer.FromContext(ctx)
+	if !ok {
+		return false
+	}
+	_, ok = caller.AuthInfo.(credentials.TLSInfo)
+	return ok
 }
 
 func verifiedServiceClient(ctx context.Context, name string) bool {

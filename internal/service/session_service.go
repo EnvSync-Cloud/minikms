@@ -475,6 +475,24 @@ func GenerateNonce() ([]byte, error) {
 
 // IssueBootstrapSession issues a session for a managed member whose private key
 // stays on the server. It is not exposed as an RPC.
+// BootstrapGrantUsed reports a live bootstrap session for this member.
+func (s *SessionService) BootstrapGrantUsed(ctx context.Context, memberID, orgID string) (bool, error) {
+	if memberID == "" || orgID == "" {
+		return false, invalidArgument("bootstrap grant fields are required")
+	}
+	tokens, err := s.policyStore.GetTokensBySubject(ctx, orgID, auth.HashSubject(memberID))
+	if err != nil {
+		return false, internalError("failed to check bootstrap grant", err)
+	}
+	now := time.Now()
+	for _, token := range tokens {
+		if !token.Revoked && token.ExpiresAt.After(now) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (s *SessionService) IssueBootstrapSession(ctx context.Context, memberID, orgID, role, certSerial string) (string, error) {
 	if memberID == "" || orgID == "" || role == "" || certSerial == "" {
 		return "", invalidArgument("bootstrap session fields are required")

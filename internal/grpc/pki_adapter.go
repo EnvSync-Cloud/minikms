@@ -28,6 +28,11 @@ type BootstrapSessionIssuer interface {
 	IssueBootstrapSession(ctx context.Context, memberID, orgID, role, certSerial string) (string, error)
 }
 
+// bootstrapGrant reports whether this org already has a live bootstrap session.
+type bootstrapGrant interface {
+	BootstrapGrantUsed(ctx context.Context, memberID, orgID string) (bool, error)
+}
+
 // PKIAdapter bridges the proto PKIServiceServer interface to the internal
 // PKIService. Durable CA material is loaded by the service for every request,
 // allowing calls to move freely between replicas.
@@ -76,12 +81,19 @@ func (a *PKIAdapter) bootstrapNewOrg(ctx context.Context, req *pb.CreateOrgCAReq
 		return nil, "", "", toStatusError(err)
 	}
 	out := &pb.CreateOrgCAResponse{CertPem: resp.CertPEM, SerialHex: resp.SerialHex}
-	// A second call returns the existing CA and does not mint another admin session.
-	if !created || a.bootstrap == nil || cert == nil || key == nil {
+	if a.bootstrap == nil || cert == nil || key == nil {
 		return out, "", "", nil
 	}
-
 	memberID := "bootstrap-admin-" + req.OrgId
+	if !created {
+		used, err := bootstrapGrantAlreadyUsed(ctx, a.bootstrap, memberID, req.OrgId)
+		if err != nil {
+			return nil, "", "", toStatusError(err)
+		}
+		if used {
+			return out, "", "", nil
+		}
+	}
 	issued, err := a.pkiSvc.IssueMemberCert(ctx, &service.IssueMemberCertRequest{
 		MemberID:    memberID,
 		MemberEmail: memberID + "@local",
@@ -106,6 +118,14 @@ func (a *PKIAdapter) bootstrapNewOrg(ctx context.Context, req *pb.CreateOrgCAReq
 		return nil, "", "", status.Error(codes.Internal, "internal server error")
 	}
 	return out, token, issued.SerialHex, nil
+}
+
+func bootstrapGrantAlreadyUsed(ctx context.Context, issuer BootstrapSessionIssuer, memberID, orgID string) (bool, error) {
+	grants, ok := issuer.(bootstrapGrant)
+	if !ok {
+		return true, nil
+	}
+	return grants.BootstrapGrantUsed(ctx, memberID, orgID)
 }
 
 func (a *PKIAdapter) CreateOrgCACSR(ctx context.Context, req *pb.CreateOrgCACSRRequest) (*pb.CreateOrgCACSRResponse, error) {

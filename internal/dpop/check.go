@@ -157,20 +157,6 @@ func privilegedMethod(fullMethod string) bool {
 	}
 }
 
-func userDataRead(fullMethod string) bool {
-	switch fullMethod {
-	case pb.KMSService_Decrypt_FullMethodName,
-		pb.KMSService_BatchDecrypt_FullMethodName,
-		pb.VaultService_Read_FullMethodName,
-		pb.VaultService_ReadVersion_FullMethodName,
-		pb.VaultService_List_FullMethodName,
-		pb.VaultService_History_FullMethodName:
-		return true
-	default:
-		return false
-	}
-}
-
 func userDataMethod(fullMethod string) bool {
 	switch fullMethod {
 	case pb.KMSService_Encrypt_FullMethodName,
