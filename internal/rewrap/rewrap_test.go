@@ -3,6 +3,8 @@ package rewrap_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -114,6 +116,123 @@ func TestRewrapCommit(t *testing.T) {
 		}
 		crypto.ZeroizeBytes(got)
 		mustNotOpen(t, f.oldKey, f.orgOf[id], ct, f.aads[id])
+	}
+}
+
+func TestMemberKeyEnvelopeSelectedAndOrgCARewrapped(t *testing.T) {
+	oldKey, newKey := twoKeys(t)
+	t.Cleanup(func() {
+		crypto.ZeroizeBytes(oldKey)
+		crypto.ZeroizeBytes(newKey)
+	})
+
+	memberKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memberPlain := crypto.MarshalECPrivateKey(memberKey)
+	t.Cleanup(func() { crypto.ZeroizeBytes(memberPlain) })
+
+	const (
+		orgID        = "org-a"
+		memberSerial = "mem-serial"
+		caSerial     = "ca-serial"
+	)
+	memberAAD := []byte(keys.MemberKeyAAD(orgID, memberSerial))
+	if string(memberAAD) != "member-key:"+orgID+":"+memberSerial {
+		t.Fatalf("member AAD = %q", memberAAD)
+	}
+	caAAD := []byte("org-ca-key:" + orgID + ":" + caSerial)
+	caPlain := randomBytes(t, 48)
+	t.Cleanup(func() { crypto.ZeroizeBytes(caPlain) })
+
+	memberCT := mustSeal(t, oldKey, orgID, memberPlain, memberAAD)
+	caCT := mustSeal(t, oldKey, orgID, caPlain, caAAD)
+	if _, err := crypto.UnmarshalECPrivateKey(memberCT); err == nil {
+		t.Fatal("member-key envelope parsed as a raw private key")
+	}
+	mustNotOpen(t, oldKey, orgID, memberCT, caAAD)
+
+	store := newMemStore()
+	store.certs["mem1"] = rewrap.CertificateRow{
+		ID:                  "mem1",
+		OrgID:               orgID,
+		SerialNumber:        memberSerial,
+		CertType:            rewrap.CertTypeMember,
+		EncryptedPrivateKey: memberCT,
+	}
+	store.certs["ca1"] = rewrap.CertificateRow{
+		ID:                  "ca1",
+		OrgID:               orgID,
+		SerialNumber:        caSerial,
+		CertType:            rewrap.CertTypeOrgIntermediateCA,
+		EncryptedPrivateKey: caCT,
+	}
+	store.certs["leaf1"] = rewrap.CertificateRow{
+		ID:                  "leaf1",
+		OrgID:               orgID,
+		SerialNumber:        "leaf-serial",
+		CertType:            "leaf",
+		EncryptedPrivateKey: []byte("out-of-scope"),
+	}
+
+	var buf bytes.Buffer
+	err = rewrap.Run(context.Background(), store, rewrap.Options{
+		OldKey:  oldKey,
+		NewKey:  newKey,
+		DryRun:  false,
+		Confirm: true,
+	}, &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	assertNoKeyHex(t, out, oldKey, newKey, memberPlain)
+	if strings.Contains(out, "member-key:") || strings.Contains(out, "org-ca-key:") {
+		t.Fatal("report contains associated data")
+	}
+
+	if len(store.listedTypes) != 2 || store.listedTypes[0] != rewrap.CertTypeOrgIntermediateCA || store.listedTypes[1] != rewrap.CertTypeMember {
+		t.Fatalf("listed types = %v", store.listedTypes)
+	}
+	if !store.read["mem1"] || !store.read["ca1"] || store.read["leaf1"] {
+		t.Fatal("certificate selection is wrong")
+	}
+	if store.updates != 2 || store.commits != 1 {
+		t.Fatalf("updates=%d commits=%d", store.updates, store.commits)
+	}
+
+	rewrappedMember := store.ciphertext("mem1")
+	if bytes.Equal(rewrappedMember, memberCT) {
+		t.Fatal("member-key envelope was not rewrapped")
+	}
+	got := mustOpen(t, newKey, orgID, rewrappedMember, memberAAD)
+	if !bytes.Equal(got, memberPlain) {
+		t.Fatal("member-key envelope did not open with the new root key")
+	}
+	crypto.ZeroizeBytes(got)
+	mustNotOpen(t, oldKey, orgID, rewrappedMember, memberAAD)
+	mustNotOpen(t, newKey, orgID, rewrappedMember, caAAD)
+
+	rewrappedCA := store.ciphertext("ca1")
+	if bytes.Equal(rewrappedCA, caCT) {
+		t.Fatal("org CA row was not rewrapped")
+	}
+	got = mustOpen(t, newKey, orgID, rewrappedCA, caAAD)
+	if !bytes.Equal(got, caPlain) {
+		t.Fatal("org CA row did not open with the new root key")
+	}
+	crypto.ZeroizeBytes(got)
+	mustNotOpen(t, oldKey, orgID, rewrappedCA, caAAD)
+	if !bytes.Equal(store.ciphertext("leaf1"), []byte("out-of-scope")) {
+		t.Fatal("out-of-scope certificate changed")
+	}
+
+	if !strings.Contains(out, "certificates cert_type="+rewrap.CertTypeMember+" scanned=1 rewrapped=1 failed=0\n") {
+		t.Fatalf("report:\n%s", out)
+	}
+	if !strings.Contains(out, "certificates cert_type="+rewrap.CertTypeOrgIntermediateCA+" scanned=1 rewrapped=1 failed=0\n") {
+		t.Fatalf("report:\n%s", out)
 	}
 }
 

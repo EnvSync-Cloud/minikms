@@ -24,8 +24,9 @@ type KeyVersionRow struct {
 	EncryptedKey []byte
 }
 
-// CertificateRow is one allowlisted certificate ciphertext. It is sealed with
-// AAD org-ca-key:<org_id>:<serial_number>.
+// CertificateRow is one allowlisted certificate ciphertext.
+// Organization CA rows use AAD org-ca-key:<org_id>:<serial_number>.
+// Member-key envelopes use AAD member-key:<org_id>:<serial_number>.
 type CertificateRow struct {
 	ID                  string
 	OrgID               string
