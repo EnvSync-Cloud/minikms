@@ -35,6 +35,13 @@ func TestFixtureMachineCannotCallPKI(t *testing.T) {
 	if status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("code = %s", status.Code(err))
 	}
+	_, err = link.authUnary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: pb.KMSService_RotateDataKey_FullMethodName}, func(context.Context, any) (any, error) {
+		t.Fatal("machine principal reached key rotation")
+		return nil, nil
+	})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("rotate code = %s", status.Code(err))
+	}
 }
 
 func TestFixtureServiceReadDeniedInEnforce(t *testing.T) {

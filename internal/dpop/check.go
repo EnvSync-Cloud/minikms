@@ -149,7 +149,12 @@ func (c *Checker) evaluate(ctx context.Context, fullMethod string) (context.Cont
 }
 
 func privilegedMethod(fullMethod string) bool {
-	return strings.Contains(fullMethod, "PKIService/") || strings.Contains(fullMethod, "SessionService/")
+	switch fullMethod {
+	case pb.KMSService_CreateDataKey_FullMethodName, pb.KMSService_RotateDataKey_FullMethodName:
+		return true
+	default:
+		return strings.Contains(fullMethod, "PKIService/") || strings.Contains(fullMethod, "SessionService/")
+	}
 }
 
 func userDataRead(fullMethod string) bool {

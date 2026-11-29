@@ -29,7 +29,7 @@ func machineBinding(ctx context.Context, scopeID, envID string) error {
 	if !ok || principal.Kind != authn.KindMachine {
 		return nil
 	}
-	if principal.AppID == "" || principal.AppID != scopeID || (principal.EnvID != "" && envID != "" && principal.EnvID != envID) {
+	if principal.AppID == "" || principal.AppID != scopeID || (principal.EnvID != "" && principal.EnvID != envID) {
 		return status.Error(codes.PermissionDenied, "permission denied")
 	}
 	return nil
