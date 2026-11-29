@@ -44,10 +44,11 @@ jobs:
           go build -o dist/minikms-rewrap ./cmd/minikms-rewrap
           go build -o dist/minikms-wrap-member-keys ./cmd/minikms-wrap-member-keys
           printf '%s\n' "${GITHUB_SHA}" > dist/SHA
+          tar -C dist -cf "minikms-linux-${GOARCH}.tar" .
 
       - name: Upload binaries
         uses: actions/upload-artifact@v4
         with:
           name: minikms-linux-${{ matrix.goarch }}
-          path: dist/
+          path: minikms-linux-${{ matrix.goarch }}.tar
           if-no-files-found: error

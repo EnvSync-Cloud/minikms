@@ -32,8 +32,8 @@ func TestDevBuildPublishesNightlyArtifacts(t *testing.T) {
 	if strings.Contains(on, "pull_request:") || !strings.Contains(on, "branches: [dev]") {
 		t.Fatalf("dev build must run only on a dev push:\n%s", on)
 	}
-	if !strings.Contains(text, "actions/upload-artifact@v4") {
-		t.Fatal("dev build must upload an artifact")
+	if !strings.Contains(text, "actions/upload-artifact@v4") || !strings.Contains(text, "tar -C dist") {
+		t.Fatal("dev build must upload a tar archive so the binaries stay executable")
 	}
 	if !strings.Contains(text, "name: minikms-linux-${{ matrix.goarch }}") {
 		t.Fatal("artifact name must be stable for nightly.link")
