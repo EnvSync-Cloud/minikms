@@ -1052,18 +1052,8 @@ func TestVaultRead_UnwrapsWrappedMemberKey(t *testing.T) {
 	assertManagedVaultRead(t, tc, []byte("vault-entry-value"))
 }
 
-func TestMemberKeyLegacyRead_Enabled(t *testing.T) {
+func TestVaultRead_RejectsRawMemberKey(t *testing.T) {
 	tc := setupVaultTest(t)
-	tc.vaultSvc.SetMemberKeyLegacyRead(true)
-	legacy := crypto.MarshalECPrivateKey(tc.memberKey)
-	defer crypto.ZeroizeBytes(legacy)
-	plantManagedMemberMaterial(t, tc, legacy)
-	assertManagedVaultRead(t, tc, []byte("legacy-vault-value"))
-}
-
-func TestMemberKeyLegacyRead_Disabled(t *testing.T) {
-	tc := setupVaultTest(t)
-	tc.vaultSvc.SetMemberKeyLegacyRead(false)
 	legacy := crypto.MarshalECPrivateKey(tc.memberKey)
 	defer crypto.ZeroizeBytes(legacy)
 	plantManagedMemberMaterial(t, tc, legacy)
@@ -1085,12 +1075,12 @@ func TestMemberKeyLegacyRead_Disabled(t *testing.T) {
 		errText = err.Error()
 	}
 	if containsKeyMaterial(errText, legacy) {
-		t.Fatal("legacy read error included member key material")
+		t.Fatal("raw member key error included member key material")
 	}
 	if err == nil {
-		t.Fatal("legacy member key read succeeded with the flag disabled")
+		t.Fatal("raw member key read succeeded")
 	}
-	if !strings.Contains(errText, "legacy member-key read is disabled") {
+	if !strings.Contains(errText, "managed member key envelope could not be opened") {
 		t.Fatalf("read error = %q", errText)
 	}
 }

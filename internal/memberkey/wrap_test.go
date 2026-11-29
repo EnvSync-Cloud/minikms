@@ -127,7 +127,7 @@ func TestMemberKeyBackfill_ConfirmCheckAndRerun(t *testing.T) {
 		if bytes.Equal(fx.store.blob(id), before[id]) {
 			t.Fatalf("row %s was not wrapped", id)
 		}
-		opened, err := keys.OpenMemberPrivateKey(fx.mgr, fx.orgOf[id], fx.serialOf[id], fx.store.blob(id), false)
+		opened, err := keys.OpenMemberPrivateKey(fx.mgr, fx.orgOf[id], fx.serialOf[id], fx.store.blob(id))
 		if err != nil {
 			t.Fatalf("open wrapped %s: %v", id, err)
 		}
@@ -191,10 +191,10 @@ func TestMemberKeyEnvelope_CatchesLegacyAndCorruptBlob(t *testing.T) {
 	if kind != keys.MemberKeyRaw {
 		t.Fatalf("legacy encoding classified as %s", kind)
 	}
-	if _, err := keys.OpenMemberPrivateKey(mgr, "org-alpha", "legacy-serial", raw, false); !errors.Is(err, keys.ErrMemberKeyLegacyDisabled) {
-		t.Fatalf("legacy read error = %v", err)
+	if _, err := keys.OpenMemberPrivateKey(mgr, "org-alpha", "legacy-serial", raw); !errors.Is(err, keys.ErrMemberKeyEnvelope) {
+		t.Fatalf("raw member key error = %v", err)
 	} else {
-		requireNoMaterial(t, "legacy read error", err.Error(), []string{"legacy-serial"}, [][]byte{raw})
+		requireNoMaterial(t, "raw member key error", err.Error(), []string{"legacy-serial"}, [][]byte{raw})
 	}
 
 	corrupt := []byte{0xff, 0x00, 0x01}
@@ -202,7 +202,7 @@ func TestMemberKeyEnvelope_CatchesLegacyAndCorruptBlob(t *testing.T) {
 	if kind != keys.MemberKeyFailed {
 		t.Fatalf("corrupt blob classified as %s", kind)
 	}
-	if _, err := keys.OpenMemberPrivateKey(mgr, "org-alpha", "corrupt-serial", corrupt, true); !errors.Is(err, keys.ErrMemberKeyEnvelope) {
+	if _, err := keys.OpenMemberPrivateKey(mgr, "org-alpha", "corrupt-serial", corrupt); !errors.Is(err, keys.ErrMemberKeyEnvelope) {
 		t.Fatalf("corrupt open error = %v", err)
 	} else {
 		requireNoMaterial(t, "corrupt open error", err.Error(), []string{"corrupt-serial"}, [][]byte{corrupt, raw})
@@ -377,7 +377,7 @@ func TestMemberKeyBackfill_OrgCAAnchorWrapsRawMembers(t *testing.T) {
 		if bytes.Equal(store.blob(spec.id), before[spec.id]) {
 			t.Fatalf("row %s was not wrapped", spec.id)
 		}
-		opened, err := keys.OpenMemberPrivateKey(mgr, spec.orgID, spec.serial, store.blob(spec.id), false)
+		opened, err := keys.OpenMemberPrivateKey(mgr, spec.orgID, spec.serial, store.blob(spec.id))
 		if err != nil {
 			t.Fatalf("open wrapped %s: %v", spec.id, err)
 		}
