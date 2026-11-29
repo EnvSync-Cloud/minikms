@@ -8,6 +8,58 @@ import (
 	"testing"
 )
 
+func TestCIWorkflowSkipsPush(t *testing.T) {
+	t.Parallel()
+
+	text := readWorkflow(t, "ci.yml")
+	on := workflowOnBlock(t, text)
+	if strings.Contains(on, "push:") {
+		t.Fatalf("CI must not run on push:\n%s", on)
+	}
+	if !strings.Contains(on, "pull_request:") || !strings.Contains(on, "workflow_dispatch:") {
+		t.Fatalf("on block = %s", on)
+	}
+	if !strings.Contains(text, "cancel-in-progress: true") {
+		t.Fatal("CI must cancel superseded runs")
+	}
+}
+
+func TestDevBuildPublishesNightlyArtifacts(t *testing.T) {
+	t.Parallel()
+
+	text := readWorkflow(t, "dev-build.yml")
+	on := workflowOnBlock(t, text)
+	if strings.Contains(on, "pull_request:") || !strings.Contains(on, "branches: [dev]") {
+		t.Fatalf("dev build must run only on a dev push:\n%s", on)
+	}
+	if !strings.Contains(text, "actions/upload-artifact@v4") || !strings.Contains(text, "tar -C dist") {
+		t.Fatal("dev build must upload a tar archive so the binaries stay executable")
+	}
+	if !strings.Contains(text, "name: minikms-linux-${{ matrix.goarch }}") {
+		t.Fatal("artifact name must be stable for nightly.link")
+	}
+	if !strings.Contains(text, "https://nightly.link/EnvSync-Cloud/minikms/workflows/dev-build/dev/minikms-linux-amd64.zip") {
+		t.Fatal("dev build must record the nightly.link URL")
+	}
+	if !strings.Contains(text, "group: dev-build") || !strings.Contains(text, "cancel-in-progress: true") {
+		t.Fatal("a newer dev push must replace the in-progress build")
+	}
+}
+
+func readWorkflow(t *testing.T, name string) string {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+	path := filepath.Join(filepath.Dir(file), "..", "..", ".github", "workflows", name)
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read workflow: %v", err)
+	}
+	return string(body)
+}
+
 func TestReleaseBumpWorkflowFile(t *testing.T) {
 	t.Parallel()
 
