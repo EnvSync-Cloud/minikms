@@ -1,9 +1,14 @@
 BEGIN;
 
 CREATE TABLE IF NOT EXISTS org_bootstrap_grants (
-    org_id     TEXT PRIMARY KEY,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    org_id        TEXT PRIMARY KEY,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    session_token TEXT,
+    member_serial TEXT
 );
+
+ALTER TABLE org_bootstrap_grants ADD COLUMN IF NOT EXISTS session_token TEXT;
+ALTER TABLE org_bootstrap_grants ADD COLUMN IF NOT EXISTS member_serial TEXT;
 
 -- Record organizations whose admin bootstrap already finished.
 -- A stored session token or a session_created audit for the bootstrap admin is that evidence.

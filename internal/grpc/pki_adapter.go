@@ -34,6 +34,11 @@ type bootstrapGrant interface {
 	BootstrapGrantUsed(ctx context.Context, memberID, orgID string) (bool, error)
 }
 
+// bootstrapRecovery returns the session committed with the grant. It does not mint another one.
+type bootstrapRecovery interface {
+	RecoverBootstrapSession(ctx context.Context, orgID string) (token, memberSerial string, ok bool, err error)
+}
+
 // PKIAdapter bridges the proto PKIServiceServer interface to the internal
 // PKIService. Durable CA material is loaded by the service for every request,
 // allowing calls to move freely between replicas.
@@ -92,7 +97,7 @@ func (a *PKIAdapter) bootstrapNewOrg(ctx context.Context, req *pb.CreateOrgCAReq
 			return nil, "", "", toStatusError(err)
 		}
 		if used {
-			return out, "", "", nil
+			return a.recoverCommittedSession(ctx, out, req.OrgId)
 		}
 	}
 	issued, err := a.pkiSvc.IssueMemberCert(ctx, &service.IssueMemberCertRequest{
@@ -116,12 +121,27 @@ func (a *PKIAdapter) bootstrapNewOrg(ctx context.Context, req *pb.CreateOrgCAReq
 		return nil, "", "", toStatusError(err)
 	}
 	if !claimed {
-		return out, "", "", nil
+		return a.recoverCommittedSession(ctx, out, req.OrgId)
 	}
 	if token == "" || issued.SerialHex == "" {
 		return nil, "", "", status.Error(codes.Internal, "internal server error")
 	}
 	return out, token, issued.SerialHex, nil
+}
+
+func (a *PKIAdapter) recoverCommittedSession(ctx context.Context, out *pb.CreateOrgCAResponse, orgID string) (*pb.CreateOrgCAResponse, string, string, error) {
+	recovery, ok := a.bootstrap.(bootstrapRecovery)
+	if !ok {
+		return out, "", "", nil
+	}
+	token, serial, found, err := recovery.RecoverBootstrapSession(ctx, orgID)
+	if err != nil {
+		return nil, "", "", toStatusError(err)
+	}
+	if !found {
+		return out, "", "", nil
+	}
+	return out, token, serial, nil
 }
 
 func bootstrapGrantAlreadyUsed(ctx context.Context, issuer BootstrapSessionIssuer, memberID, orgID string) (bool, error) {

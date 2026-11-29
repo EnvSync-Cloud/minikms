@@ -845,8 +845,8 @@ func TestCreateOrgCABootstrapSessionOnce(t *testing.T) {
 	if _, err := client.CreateOrgCA(ctx, &pb.CreateOrgCARequest{OrgId: "org-bootstrap-1", OrgName: "Bootstrap Org"}, ggrpc.Header(&again)); err != nil {
 		t.Fatalf("second CreateOrgCA: %v", err)
 	}
-	if len(again.Get(BootstrapSessionHeader)) != 0 || issuer.calls != 1 {
-		t.Fatalf("existing org minted another admin session (calls=%d header=%v)", issuer.calls, again.Get(BootstrapSessionHeader))
+	if len(again.Get(BootstrapSessionHeader)) != 1 || again.Get(BootstrapSessionHeader)[0] != issuer.token || issuer.calls != 1 {
+		t.Fatalf("retry did not return the original session without minting another (calls=%d header=%v)", issuer.calls, again.Get(BootstrapSessionHeader))
 	}
 
 	issuer.used = false
@@ -866,19 +866,20 @@ func TestCreateOrgCABootstrapSessionOnce(t *testing.T) {
 	if _, err := client.CreateOrgCA(ctx, &pb.CreateOrgCARequest{OrgId: "org-bootstrap-2", OrgName: "Retry Org"}, ggrpc.Header(&third)); err != nil {
 		t.Fatalf("third CreateOrgCA: %v", err)
 	}
-	if len(third.Get(BootstrapSessionHeader)) != 0 || issuer.calls != callsAfter {
+	if len(third.Get(BootstrapSessionHeader)) != 1 || third.Get(BootstrapSessionHeader)[0] != issuer.token || issuer.calls != callsAfter {
 		t.Fatalf("completed bootstrap minted another session calls=%d header=%v", issuer.calls, third.Get(BootstrapSessionHeader))
 	}
 }
 
 type fakeBootstrapIssuer struct {
-	mu    sync.Mutex
-	token string
-	calls int
-	orgID string
-	role  string
-	used  bool
-	fail  bool
+	mu     sync.Mutex
+	token  string
+	calls  int
+	orgID  string
+	role   string
+	used   bool
+	fail   bool
+	serial string
 }
 
 func (f *fakeBootstrapIssuer) BootstrapGrantUsed(context.Context, string, string) (bool, error) {
@@ -890,6 +891,15 @@ func (f *fakeBootstrapIssuer) BootstrapGrantUsed(context.Context, string, string
 func (f *fakeBootstrapIssuer) IssueBootstrapSession(ctx context.Context, memberID, orgID, role, certSerial string) (string, error) {
 	token, _, err := f.ClaimBootstrapSession(ctx, memberID, orgID, role, certSerial)
 	return token, err
+}
+
+func (f *fakeBootstrapIssuer) RecoverBootstrapSession(context.Context, string) (string, string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.used || f.token == "" {
+		return "", "", false, nil
+	}
+	return f.token, f.serial, true, nil
 }
 
 func (f *fakeBootstrapIssuer) ClaimBootstrapSession(_ context.Context, memberID, orgID, role, certSerial string) (string, bool, error) {
@@ -909,6 +919,7 @@ func (f *fakeBootstrapIssuer) ClaimBootstrapSession(_ context.Context, memberID,
 		return "", false, nil
 	}
 	f.used = true
+	f.serial = certSerial
 	return f.token, true, nil
 }
 

@@ -499,7 +499,7 @@ func (s *SessionService) ClaimBootstrapSession(ctx context.Context, memberID, or
 		return "", false, invalidArgument("bootstrap session fields are required")
 	}
 	claimer, ok := s.registry.(interface {
-		ClaimBootstrapSession(context.Context, string, *auth.TokenEntry) (bool, error)
+		ClaimBootstrapSession(context.Context, string, *auth.TokenEntry, string) (bool, error)
 	})
 	if !ok {
 		return "", false, internalError("bootstrap grant store is not configured", nil)
@@ -543,7 +543,7 @@ func (s *SessionService) ClaimBootstrapSession(ctx context.Context, memberID, or
 		CertSerial:  certSerial,
 		Scopes:      scopes,
 	}
-	claimed, err := claimer.ClaimBootstrapSession(ctx, orgID, entry)
+	claimed, err := claimer.ClaimBootstrapSession(ctx, orgID, entry, signed)
 	if err != nil {
 		return "", false, internalError("failed to store bootstrap grant", err)
 	}
@@ -553,6 +553,24 @@ func (s *SessionService) ClaimBootstrapSession(ctx context.Context, memberID, or
 	_ = s.auditLogger.Log(ctx, orgID, "session_created", memberID,
 		fmt.Sprintf("Bootstrap session created (jti: %s, cert: %s)", jti, certSerial), "")
 	return signed, true, nil
+}
+
+// RecoverBootstrapSession returns the session already committed for this org.
+func (s *SessionService) RecoverBootstrapSession(ctx context.Context, orgID string) (string, string, bool, error) {
+	if orgID == "" {
+		return "", "", false, invalidArgument("org_id is required")
+	}
+	recovery, ok := s.registry.(interface {
+		RecoverBootstrapSession(context.Context, string) (string, string, bool, error)
+	})
+	if !ok {
+		return "", "", false, nil
+	}
+	token, serial, found, err := recovery.RecoverBootstrapSession(ctx, orgID)
+	if err != nil {
+		return "", "", false, internalError("failed to read bootstrap session", err)
+	}
+	return token, serial, found, nil
 }
 
 func (s *SessionService) IssueBootstrapSession(ctx context.Context, memberID, orgID, role, certSerial string) (string, error) {
