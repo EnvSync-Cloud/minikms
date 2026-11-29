@@ -559,6 +559,34 @@ func TestPKIAdapter_IssueMemberCertFromCSR(t *testing.T) {
 	}
 }
 
+func TestPKIAdapter_IssueMemberCertFromCSR_MemberRejected(t *testing.T) {
+	adapter := setupPKIAdapter(t)
+	const orgID = "org-pki-csr-member"
+	if _, err := adapter.CreateOrgCA(pkiPrincipal(orgID, "admin"), &pb.CreateOrgCARequest{
+		OrgId: orgID, OrgName: "CSR Member Org",
+	}); err != nil {
+		t.Fatalf("CreateOrgCA: %v", err)
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject: pkix.Name{CommonName: "member@example.com"},
+	}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
+	_, err = adapter.IssueMemberCert(pkiPrincipal(orgID, "member"), &pb.IssueMemberCertRequest{
+		MemberId: "member-csr", MemberEmail: "member@example.com",
+		OrgId: orgID, Role: "admin", CsrPem: string(csrPEM),
+	})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("code = %v, want %v", status.Code(err), codes.PermissionDenied)
+	}
+}
+
 func TestPKIAdapter_IssueMemberCertFromCSR_Invalid(t *testing.T) {
 	adapter := setupPKIAdapter(t)
 	ctx := pkiPrincipal("org-pki-csr-bad", "admin")
