@@ -160,6 +160,37 @@ func TestReset(t *testing.T) {
 	}
 }
 
+func TestAllow_IgnoresLegacySortedSet(t *testing.T) {
+	clock := testLimiter(t, 1, 1)
+	ctx := context.Background()
+	client := redis.NewClient(&redis.Options{Addr: clock.server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.ZAdd(ctx, legacyKeyPrefix+"caller", redis.Z{Score: 1, Member: "old"}).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	ok, err := clock.limiter.Allow(ctx, "caller")
+	if err != nil || !ok {
+		t.Fatalf("allow beside a legacy bucket = %v, %v", ok, err)
+	}
+	if typ, err := client.Type(ctx, legacyKeyPrefix+"caller").Result(); err != nil || typ != "zset" {
+		t.Fatalf("legacy key type = %s, %v", typ, err)
+	}
+	if typ, err := client.Type(ctx, keyPrefix+"caller").Result(); err != nil || typ != "hash" {
+		t.Fatalf("v2 key type = %s, %v", typ, err)
+	}
+
+	if err := clock.limiter.Reset(ctx, "caller"); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{legacyKeyPrefix + "caller", keyPrefix + "caller"} {
+		n, err := client.Exists(ctx, key).Result()
+		if err != nil || n != 0 {
+			t.Fatalf("reset left %s (%d, %v)", key, n, err)
+		}
+	}
+}
+
 func TestAllow_Unconfigured(t *testing.T) {
 	ctx := context.Background()
 	if _, err := NewRateLimiter(nil, 10, 10).Allow(ctx, "caller"); err == nil {

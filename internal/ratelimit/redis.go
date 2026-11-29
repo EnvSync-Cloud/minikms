@@ -8,6 +8,14 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// v2 is a hash. v1 was a sorted set at ratelimit:<caller>.
+// The names stay separate so a rolling upgrade does not read the wrong type.
+// While both versions are serving, a caller can spend each bucket.
+const (
+	keyPrefix       = "ratelimit:v2:"
+	legacyKeyPrefix = "ratelimit:"
+)
+
 // RateLimiter is a Redis token bucket shared by every replica.
 // Refill is MINIKMS_RATE_LIMIT_PER_SECOND. Capacity is MINIKMS_RATE_LIMIT_BURST.
 // A rejected call does not consume a token. Redis errors fail closed.
@@ -78,7 +86,7 @@ func (r *RateLimiter) Allow(ctx context.Context, key string) (bool, error) {
 		return false, fmt.Errorf("rate limit is not configured")
 	}
 	ttl := tokenTTL(r.maxPerSec, r.burstLimit)
-	result, err := r.script.Run(ctx, r.client, []string{"ratelimit:" + key}, r.maxPerSec, r.burstLimit, ttl.Milliseconds()).Int()
+	result, err := r.script.Run(ctx, r.client, []string{keyPrefix + key}, r.maxPerSec, r.burstLimit, ttl.Milliseconds()).Int()
 	if err != nil {
 		return false, fmt.Errorf("rate limit check failed: %w", err)
 	}
@@ -90,7 +98,7 @@ func (r *RateLimiter) Reset(ctx context.Context, key string) error {
 	if r == nil || r.client == nil {
 		return fmt.Errorf("rate limit is not configured")
 	}
-	return r.client.Del(ctx, "ratelimit:"+key).Err()
+	return r.client.Del(ctx, keyPrefix+key, legacyKeyPrefix+key).Err()
 }
 
 // tokenTTL keeps an idle bucket until it would have refilled, plus a margin.
