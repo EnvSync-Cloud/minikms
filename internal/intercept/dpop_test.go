@@ -1,6 +1,7 @@
 package intercept
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -8,6 +9,9 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
+	"log"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,8 +33,14 @@ func TestEnforceAcceptsOriginalProofOnly(t *testing.T) {
 	token := accessToken(t, accessKey, thumbprint(t, userKey), now)
 	original := dpopProof(t, userKey, token, "GET", "https://api.envsync.cloud/api/secrets", now)
 	checker := enforceChecker(t, accessKey, now)
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
 	principal := callDecrypt(t, checker, original, token, "x-envsync-dpop-mode", "off", "dpop-skip", "1")
+	if !strings.Contains(logs.String(), "result=valid") || strings.Contains(logs.String(), token) || strings.Contains(logs.String(), original) {
+		t.Fatalf("valid check log = %q", logs.String())
+	}
 	if principal.Kind != authn.KindUser || principal.ActorID != "user-1" || principal.Role != "" {
 		t.Fatalf("principal = %+v", principal)
 	}
