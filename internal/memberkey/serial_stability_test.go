@@ -91,7 +91,7 @@ func TestWrapInPlaceKeepsSerialAndStatus(t *testing.T) {
 		if bytes.Equal(fx.store.blob(id), beforeBlobs[id]) {
 			t.Errorf("certificate %s was not wrapped in place", id)
 		}
-		opened, err := keys.OpenMemberPrivateKey(fx.mgr, fx.orgOf[id], fx.serialOf[id], fx.store.blob(id), false)
+		opened, err := keys.OpenMemberPrivateKey(fx.mgr, fx.orgOf[id], fx.serialOf[id], fx.store.blob(id))
 		if err != nil {
 			t.Fatalf("open wrapped %s: %v", id, err)
 		}

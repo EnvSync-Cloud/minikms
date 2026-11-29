@@ -49,10 +49,6 @@ type VaultService struct {
 	vaultStore     VaultStore
 	auditLogger    *audit.AuditLogger
 	sessionService *SessionService
-	// memberKeyLegacyRead allows opening managed member key rows that are not yet
-	// stored as member-key envelopes.
-	// TODO: remove the legacy member-key read path after the member-key wrap backfill check passes.
-	memberKeyLegacyRead bool
 }
 
 // NewVaultService creates a new VaultService.
@@ -64,12 +60,11 @@ func NewVaultService(
 	sessionService *SessionService,
 ) *VaultService {
 	return &VaultService{
-		dekManager:          dekManager,
-		orgCAWrapMgr:        orgCAWrapMgr,
-		vaultStore:          vaultStore,
-		auditLogger:         auditLogger,
-		sessionService:      sessionService,
-		memberKeyLegacyRead: true,
+		dekManager:     dekManager,
+		orgCAWrapMgr:   orgCAWrapMgr,
+		vaultStore:     vaultStore,
+		auditLogger:    auditLogger,
+		sessionService: sessionService,
 	}
 }
 
@@ -77,15 +72,6 @@ func NewVaultService(
 func (v *VaultService) SetOrgKeyManager(mgr *keys.OrgKeyManager) {
 	if v != nil {
 		v.orgKeyMgr = mgr
-	}
-}
-
-// SetMemberKeyLegacyRead controls whether managed member key rows that are not
-// yet stored as member-key envelopes can still be opened.
-// TODO: remove the legacy member-key read path after the member-key wrap backfill check passes.
-func (v *VaultService) SetMemberKeyLegacyRead(enabled bool) {
-	if v != nil {
-		v.memberKeyLegacyRead = enabled
 	}
 }
 
@@ -634,8 +620,7 @@ func (v *VaultService) loadMemberPrivateKey(orgID string, record *pkistore.CertR
 	if record.OrgID != "" {
 		orgID = record.OrgID
 	}
-	// TODO: remove the legacy member-key read path after the member-key wrap backfill check passes.
-	key, err := keys.OpenMemberPrivateKey(v.orgKeyMgr, orgID, record.SerialNumber, record.EncryptedPrivateKey, v.memberKeyLegacyRead)
+	key, err := keys.OpenMemberPrivateKey(v.orgKeyMgr, orgID, record.SerialNumber, record.EncryptedPrivateKey)
 	if err != nil {
 		return nil, memberKeyReadError(err)
 	}
@@ -646,8 +631,6 @@ func memberKeyReadError(err error) error {
 	switch {
 	case errors.Is(err, keys.ErrMemberKeyUnavailable):
 		return NewDomainError(ErrorFailedPrecondition, "managed member key is not available", nil)
-	case errors.Is(err, keys.ErrMemberKeyLegacyDisabled):
-		return NewDomainError(ErrorFailedPrecondition, keys.ErrMemberKeyLegacyDisabled.Error(), nil)
 	default:
 		return NewDomainError(ErrorFailedPrecondition, "managed member key envelope could not be opened", nil)
 	}

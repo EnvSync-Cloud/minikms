@@ -79,7 +79,7 @@ func TestOpenMemberPrivateKey(t *testing.T) {
 		t.Fatalf("seal: %v", err)
 	}
 
-	opened, err := OpenMemberPrivateKey(mgr, "org-1", "serial-1", sealed, false)
+	opened, err := OpenMemberPrivateKey(mgr, "org-1", "serial-1", sealed)
 	if err != nil {
 		t.Fatalf("open envelope: %v", err)
 	}
@@ -87,23 +87,15 @@ func TestOpenMemberPrivateKey(t *testing.T) {
 		t.Fatal("opened member key does not match")
 	}
 
-	legacy, err := OpenMemberPrivateKey(mgr, "org-1", "serial-1", raw, true)
-	if err != nil {
-		t.Fatalf("open legacy: %v", err)
-	}
-	if !legacy.PublicKey.Equal(&key.PublicKey) {
-		t.Fatal("legacy member key does not match")
-	}
-
-	_, err = OpenMemberPrivateKey(mgr, "org-1", "serial-1", raw, false)
-	if !errors.Is(err, ErrMemberKeyLegacyDisabled) {
-		t.Fatalf("legacy disabled error = %v", err)
+	_, err = OpenMemberPrivateKey(mgr, "org-1", "serial-1", raw)
+	if !errors.Is(err, ErrMemberKeyEnvelope) {
+		t.Fatalf("raw member key error = %v", err)
 	}
 	if strings.Contains(err.Error(), "serial-1") || containsMaterial(err.Error(), raw) {
-		t.Fatal("legacy disabled error included key material or a serial")
+		t.Fatal("raw member key error included key material or a serial")
 	}
 
-	_, err = OpenMemberPrivateKey(mgr, "org-1", "serial-1", []byte{0xff, 0x00, 0x01}, true)
+	_, err = OpenMemberPrivateKey(mgr, "org-1", "serial-1", []byte{0xff, 0x00, 0x01})
 	if !errors.Is(err, ErrMemberKeyEnvelope) {
 		t.Fatalf("corrupt blob error = %v", err)
 	}
@@ -112,22 +104,22 @@ func TestOpenMemberPrivateKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seal garbage: %v", err)
 	}
-	_, err = OpenMemberPrivateKey(mgr, "org-1", "serial-2", garbage, true)
+	_, err = OpenMemberPrivateKey(mgr, "org-1", "serial-2", garbage)
 	if !errors.Is(err, ErrMemberKeyEnvelope) {
 		t.Fatalf("inner encoding error = %v", err)
 	}
 
-	_, err = OpenMemberPrivateKey(nil, "org-1", "serial-1", sealed, true)
+	_, err = OpenMemberPrivateKey(nil, "org-1", "serial-1", sealed)
 	if err == nil || !strings.Contains(err.Error(), "organization key manager is not configured") {
 		t.Fatalf("nil manager error = %v", err)
 	}
 
-	_, err = OpenMemberPrivateKey(mgr, "org-1", "serial-1", nil, true)
+	_, err = OpenMemberPrivateKey(mgr, "org-1", "serial-1", nil)
 	if !errors.Is(err, ErrMemberKeyUnavailable) {
 		t.Fatalf("empty blob error = %v", err)
 	}
 
-	_, err = OpenMemberPrivateKey(mgr, "", "serial-1", raw, true)
+	_, err = OpenMemberPrivateKey(mgr, "", "serial-1", raw)
 	if !errors.Is(err, ErrMemberKeyEnvelope) {
 		t.Fatalf("missing org error = %v", err)
 	}

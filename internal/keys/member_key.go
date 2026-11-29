@@ -26,11 +26,6 @@ var (
 
 	// ErrMemberKeyEnvelope means the member-key envelope could not be opened.
 	ErrMemberKeyEnvelope = errors.New("managed member key envelope could not be opened")
-
-	// ErrMemberKeyLegacyDisabled means the row is not a member-key envelope and
-	// legacy member-key read is disabled.
-	// TODO: remove the legacy member-key read path after the member-key wrap backfill check passes.
-	ErrMemberKeyLegacyDisabled = errors.New("managed member key envelope could not be opened; legacy member-key read is disabled")
 )
 
 // MemberKeyAAD binds managed member key material to its organization and certificate serial.
@@ -61,10 +56,8 @@ func ClassifyMemberKeyMaterial(orgKey, blob []byte, orgID, serial string) (strin
 }
 
 // OpenMemberPrivateKey opens managed member key material sealed with MemberKeyAAD.
-// When allowLegacy is set and the envelope does not open, the previous encoding is accepted.
-// Key bytes are zeroized after the key is parsed.
-// TODO: remove the legacy member-key read path after the member-key wrap backfill check passes.
-func OpenMemberPrivateKey(mgr *OrgKeyManager, orgID, serial string, blob []byte, allowLegacy bool) (*ecdsa.PrivateKey, error) {
+// A raw member-key blob is rejected. Key bytes are zeroized after the key is parsed.
+func OpenMemberPrivateKey(mgr *OrgKeyManager, orgID, serial string, blob []byte) (*ecdsa.PrivateKey, error) {
 	if mgr == nil {
 		return nil, fmt.Errorf("organization key manager is not configured")
 	}
@@ -80,25 +73,15 @@ func OpenMemberPrivateKey(mgr *OrgKeyManager, orgID, serial string, blob []byte,
 
 	kind, keyBytes := ClassifyMemberKeyMaterial(orgKey, blob, orgID, serial)
 	defer crypto.ZeroizeBytes(keyBytes)
-	switch kind {
-	case MemberKeyWrapped:
-		key, err := crypto.UnmarshalECPrivateKey(keyBytes)
-		if err != nil {
-			return nil, ErrMemberKeyEnvelope
+	if kind != MemberKeyWrapped {
+		if kind == MemberKeyEmpty {
+			return nil, ErrMemberKeyUnavailable
 		}
-		return key, nil
-	case MemberKeyRaw:
-		if !allowLegacy {
-			return nil, ErrMemberKeyLegacyDisabled
-		}
-		key, err := crypto.UnmarshalECPrivateKey(keyBytes)
-		if err != nil {
-			return nil, ErrMemberKeyEnvelope
-		}
-		return key, nil
-	case MemberKeyEmpty:
-		return nil, ErrMemberKeyUnavailable
-	default:
 		return nil, ErrMemberKeyEnvelope
 	}
+	key, err := crypto.UnmarshalECPrivateKey(keyBytes)
+	if err != nil {
+		return nil, ErrMemberKeyEnvelope
+	}
+	return key, nil
 }

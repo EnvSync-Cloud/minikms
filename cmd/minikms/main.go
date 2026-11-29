@@ -199,7 +199,6 @@ func main() {
 		sessionSvc,
 	)
 	vaultSvc.SetOrgKeyManager(orgKeyMgr)
-	vaultSvc.SetMemberKeyLegacyRead(cfg.MemberKeyLegacyRead)
 
 	// Create gRPC adapters
 	kmsAdapter := grpcadapter.NewKMSAdapter(kmsSvc, keySvc)
