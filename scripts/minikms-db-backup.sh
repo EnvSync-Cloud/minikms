@@ -97,7 +97,64 @@ fi
 
 command -v pg_dump >/dev/null 2>&1 || die "pg_dump is required"
 command -v gpg >/dev/null 2>&1 || die "gpg is required"
+command -v python3 >/dev/null 2>&1 || die "python3 is required"
 [[ -n "${MINIKMS_DB_URL:-}" ]] || die "MINIKMS_DB_URL is required"
+
+# Keep a password out of pg_dump's argv. /proc/pid/cmdline is world-readable.
+pgpass=$(mktemp "${TMPDIR:-/tmp}/minikms-pgpass.XXXXXX")
+chmod 600 "$pgpass"
+trap 'rm -f "$pgpass"' EXIT
+db_url=$(MINIKMS_DB_URL="$MINIKMS_DB_URL" python3 - "$pgpass" <<'PY'
+import os
+import sys
+from urllib.parse import unquote, urlparse, urlunparse
+
+url = os.environ["MINIKMS_DB_URL"]
+pgpass_path = sys.argv[1]
+
+def write_pgpass(host, port, database, user, password):
+    if not password:
+        return
+    def esc(value):
+        return value.replace("\\", "\\\\").replace(":", "\\:")
+    line = ":".join(esc(part) for part in (host, port, database, user, password))
+    with open(pgpass_path, "w", encoding="utf-8") as handle:
+        handle.write(line + "\n")
+    os.chmod(pgpass_path, 0o600)
+
+if "://" in url:
+    parsed = urlparse(url)
+    password = unquote(parsed.password or "")
+    host = parsed.hostname or ""
+    port = str(parsed.port or "*")
+    user = unquote(parsed.username or "")
+    database = unquote(parsed.path.lstrip("/").split("?", 1)[0])
+    write_pgpass(host, port, database, user, password)
+    host_for_url = f"[{host}]" if ":" in host else host
+    hostport = host_for_url if parsed.port is None else f"{host_for_url}:{parsed.port}"
+    netloc = f"{user}@{hostport}" if user else hostport
+    print(urlunparse((parsed.scheme, netloc, parsed.path, "", parsed.query, "")))
+else:
+    fields = {}
+    for part in url.split():
+        if "=" not in part:
+            continue
+        key, value = part.split("=", 1)
+        fields[key] = value.strip("'\"")
+    write_pgpass(
+        fields.get("host", ""),
+        fields.get("port", "*"),
+        fields.get("dbname", fields.get("database", "")),
+        fields.get("user", ""),
+        fields.get("password", ""),
+    )
+    kept = [part for part in url.split() if not part.startswith("password=")]
+    print(" ".join(kept))
+PY
+)
+if [[ -s "$pgpass" ]]; then
+  export PGPASSFILE="$pgpass"
+fi
 
 # The passphrase prompt uses the controlling terminal, not the dump stream.
 if [[ -z "${GPG_TTY:-}" ]]; then
@@ -116,7 +173,7 @@ case "$format" in
   custom) dump_cmd+=(--format=custom) ;;
   sql) dump_cmd+=(--format=plain) ;;
 esac
-dump_cmd+=(--dbname="$MINIKMS_DB_URL")
+dump_cmd+=(--dbname="$db_url")
 
 export PGAPPNAME="${PGAPPNAME:-minikms-db-backup}"
 
@@ -154,11 +211,25 @@ if [[ ! -s "$partial" ]]; then
 fi
 
 chmod 600 "$partial"
-# mv -n must not replace an archive created after the earlier check.
-mv -n -- "$partial" "$output"
-if [[ -e "$partial" ]]; then
+# A hard link refuses an existing file or a directory. mv -n would move the
+# archive inside a directory created at the destination.
+if ! python3 - "$partial" "$output" <<'PY'
+import os
+import sys
+
+src, dst = sys.argv[1], sys.argv[2]
+try:
+    os.link(src, dst)
+except OSError:
+    sys.exit(1)
+os.unlink(src)
+PY
+then
   chmod 600 "$partial" 2>/dev/null || true
   die "refusing to overwrite ${output}; encrypted bytes kept at ${partial}"
+fi
+if [[ ! -f "$output" ]]; then
+  die "refusing to publish ${output}; destination is not a file"
 fi
 chmod 600 "$output"
 
@@ -173,13 +244,14 @@ set -C
   printf '%s\n' "created_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   printf '%s\n' "The passphrase was typed on the tty. It is not in this file."
   printf '%s\n' "Decrypt on the tty: gpg --pinentry-mode loopback --decrypt --output minikms-restore.dump -- ${quoted_output}"
+  printf '%s\n' "Restore into an empty database. Do not restore into the live populated database."
   if [[ "$format" == "custom" ]]; then
-    printf '%s\n' "Then run pg_restore --no-password --dbname \"\$MINIKMS_DB_URL\" minikms-restore.dump"
+    printf '%s\n' "Then run pg_restore --exit-on-error --no-password --dbname \"\$EMPTY_DATABASE_URL\" minikms-restore.dump"
   else
-    printf '%s\n' "Then run psql --no-password \"\$MINIKMS_DB_URL\" -f minikms-restore.dump"
+    printf '%s\n' "Then run psql --no-password --set ON_ERROR_STOP=1 \"\$EMPTY_DATABASE_URL\" -f minikms-restore.dump"
   fi
   printf '%s\n' "Restore plan:"
-  printf '%s\n' "Restore that dump."
+  printf '%s\n' "Restore that dump into an empty database."
   printf '%s\n' "Keep the previous miniKMS image until the raw member-key read fallback is removed."
   printf '%s\n' "Do not delete this backup."
 } > "$note"
@@ -217,7 +289,7 @@ fi
 printf '%s\n' "format: ${format}"
 printf '%s\n' "mode: 600"
 printf '%s\n' "Restore plan:"
-printf '%s\n' "Restore that dump."
+printf '%s\n' "Restore that dump into an empty database."
 printf '%s\n' "Keep the previous miniKMS image until the raw member-key read fallback is removed."
 printf '%s\n' "Do not delete this backup."
 if [[ "$note_status" -ne 0 ]]; then
