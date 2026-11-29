@@ -1,13 +1,18 @@
 name: CI
 
+# Pull requests run the suite once. The merge push and the release-bump
+# push that follows it do not run this suite again.
 on:
-  push:
-    branches: [main, dev]
   pull_request:
     branches: [main, dev]
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   lint:

@@ -1,0 +1,53 @@
+name: Dev build
+
+# Latest dev binaries, without the test suite or image build.
+# https://nightly.link/EnvSync-Cloud/minikms/workflows/dev-build/dev/minikms-linux-amd64.zip
+# The arm64 archive is minikms-linux-arm64.zip.
+
+on:
+  push:
+    branches: [dev]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-build
+  cancel-in-progress: true
+
+jobs:
+  binaries:
+    name: linux/${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        goarch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Build
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          go build -o dist/minikms ./cmd/minikms
+          go build -o dist/minikms-escrow ./cmd/minikms-escrow
+          go build -o dist/minikms-rewrap ./cmd/minikms-rewrap
+          go build -o dist/minikms-wrap-member-keys ./cmd/minikms-wrap-member-keys
+          printf '%s\n' "${GITHUB_SHA}" > dist/SHA
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: minikms-linux-${{ matrix.goarch }}
+          path: dist/
+          if-no-files-found: error
