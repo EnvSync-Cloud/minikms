@@ -194,11 +194,13 @@ func TestPostgres_BootstrapGrantSurvivesExpiryAndRevocation(t *testing.T) {
 		CertSerial:  "abc",
 		Scopes:      []string{"vault:read"},
 	}
-	claimed, err := store.ClaimBootstrapSession(ctx, "org-grant", entry)
+	orgGrant := "org-grant-" + uuid.NewString()
+	orgRace := "org-grant-race-" + uuid.NewString()
+	claimed, err := store.ClaimBootstrapSession(ctx, orgGrant, entry)
 	if err != nil || !claimed {
 		t.Fatalf("first claim claimed=%v err=%v", claimed, err)
 	}
-	again, err := store.ClaimBootstrapSession(ctx, "org-grant", &auth.TokenEntry{
+	again, err := store.ClaimBootstrapSession(ctx, orgGrant, &auth.TokenEntry{
 		JTI: entry.JTI + "-2", SubjectHash: entry.SubjectHash, JWTHash: "other",
 		IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour),
 	})
@@ -214,7 +216,7 @@ func TestPostgres_BootstrapGrantSurvivesExpiryAndRevocation(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			<-start
-			ok, err := store.ClaimBootstrapSession(ctx, "org-grant-race", &auth.TokenEntry{
+			ok, err := store.ClaimBootstrapSession(ctx, orgRace, &auth.TokenEntry{
 				JTI:         fmt.Sprintf("race-%d-%s", i, entry.JTI),
 				SubjectHash: "race-subject",
 				JWTHash:     "race-hash",
