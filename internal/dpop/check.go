@@ -84,6 +84,7 @@ func (c *Checker) Apply(ctx context.Context, fullMethod string) (context.Context
 	}
 	next, reason, err := c.evaluate(ctx, fullMethod)
 	if err == nil {
+		log.Printf("dpop check method=%s result=valid", fullMethod)
 		return next, nil
 	}
 	log.Printf("dpop check method=%s result=%s", fullMethod, reason)
