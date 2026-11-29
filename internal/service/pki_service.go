@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
@@ -866,6 +867,82 @@ func (s *PKIService) IssueMemberCert(ctx context.Context, req *IssueMemberCertRe
 	return &IssueMemberCertResponse{
 		CertPEM:   string(certPEM),
 		KeyPEM:    string(keyPEM),
+		SerialHex: serialHex,
+	}, nil
+}
+
+// IssueMemberCertFromCSRRequest issues a member certificate for a key the caller already holds.
+type IssueMemberCertFromCSRRequest struct {
+	MemberID  string
+	OrgID     string
+	Role      string
+	CSRPEM    string
+	OrgCACert *x509.Certificate
+	OrgCAKey  *ecdsa.PrivateKey
+}
+
+// IssueMemberCertFromCSR stores a member certificate and leaves the private key with the caller.
+func (s *PKIService) IssueMemberCertFromCSR(ctx context.Context, req *IssueMemberCertFromCSRRequest) (*IssueMemberCertResponse, error) {
+	if req == nil {
+		return nil, invalidArgument("request is required")
+	}
+	if err := requireFields(
+		requiredField("member_id", req.MemberID),
+		requiredField("org_id", req.OrgID),
+		requiredField("role", req.Role),
+		requiredField("csr_pem", req.CSRPEM),
+	); err != nil {
+		return nil, err
+	}
+	if req.OrgCACert == nil || req.OrgCAKey == nil {
+		return nil, NewDomainError(ErrorFailedPrecondition, "organization CA is not available", nil)
+	}
+
+	block, _ := pem.Decode([]byte(req.CSRPEM))
+	if block == nil {
+		return nil, invalidArgument("csr_pem is invalid")
+	}
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		return nil, NewDomainError(ErrorInvalidArgument, "csr is invalid", err)
+	}
+	pub, ok := csr.PublicKey.(*ecdsa.PublicKey)
+	if !ok || pub.Curve != elliptic.P256() {
+		return nil, invalidArgument("csr public key must be P-256")
+	}
+
+	memberCert, certDER, err := pki.IssueMemberCertFromCSR(
+		block.Bytes, req.MemberID, req.OrgID, req.Role,
+		req.OrgCACert, req.OrgCAKey,
+		365*24*time.Hour, nil,
+	)
+	if err != nil {
+		return nil, NewDomainError(ErrorInvalidArgument, "csr is invalid", err)
+	}
+
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	serialHex := memberCert.SerialNumber.Text(16)
+	if s.store != nil {
+		if err := s.store.StoreCertificate(ctx, &pkistore.CertRecord{
+			SerialNumber: serialHex,
+			CertType:     "member",
+			OrgID:        req.OrgID,
+			SubjectCN:    memberCert.Subject.CommonName,
+			CertPEM:      string(certPEM),
+			Status:       "active",
+			IssuedAt:     memberCert.NotBefore,
+			ExpiresAt:    memberCert.NotAfter,
+		}); err != nil {
+			return nil, internalError("failed to store member certificate", err)
+		}
+	}
+
+	_ = s.auditLogger.Log(ctx, req.OrgID, "member_cert_issued", req.MemberID,
+		fmt.Sprintf("Member certificate issued for %s", memberCert.Subject.CommonName), "")
+
+	return &IssueMemberCertResponse{
+		CertPEM:   string(certPEM),
+		KeyPEM:    "",
 		SerialHex: serialHex,
 	}, nil
 }

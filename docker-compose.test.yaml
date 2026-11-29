@@ -33,6 +33,13 @@ x-minikms-environment: &minikms-environment
   MINIKMS_GRPC_ADDR: "0.0.0.0:50051"
   # Local test stack only. Production must use TLS and leave this unset.
   MINIKMS_ALLOW_INSECURE: "true"
+  MINIKMS_DPOP_MODE: ${MINIKMS_DPOP_MODE:-off}
+  MINIKMS_DPOP_ISSUER: ${MINIKMS_DPOP_ISSUER:-}
+  MINIKMS_DPOP_JWKS_URL: ${MINIKMS_DPOP_JWKS_URL:-}
+  MINIKMS_DPOP_AUDIENCE: ${MINIKMS_DPOP_AUDIENCE:-}
+  MINIKMS_DPOP_ALLOWED_HTU_ORIGINS: ${MINIKMS_DPOP_ALLOWED_HTU_ORIGINS:-}
+  MINIKMS_RATE_LIMIT_PER_SECOND: ${MINIKMS_RATE_LIMIT_PER_SECOND:-100}
+  MINIKMS_RATE_LIMIT_BURST: ${MINIKMS_RATE_LIMIT_BURST:-200}
 
 x-minikms-service: &minikms-service
   build: .
@@ -43,6 +50,8 @@ x-minikms-service: &minikms-service
       condition: service_healthy
     migrate:
       condition: service_completed_successfully
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
   healthcheck:
     test: ["CMD", "nc", "-z", "localhost", "50051"]
     interval: 3s

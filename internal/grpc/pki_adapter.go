@@ -3,6 +3,7 @@ package grpc
 import (
 	"context"
 	"encoding/pem"
+	"strings"
 
 	pb "github.com/envsync-cloud/minikms/api/proto/minikms/v1"
 	"github.com/envsync-cloud/minikms/internal/authn"
@@ -178,7 +179,9 @@ func (a *PKIAdapter) IssueMemberCert(ctx context.Context, req *pb.IssueMemberCer
 	if req == nil {
 		req = &pb.IssueMemberCertRequest{}
 	}
-	if _, err := authorizePKI(ctx, req.OrgId, false); err != nil {
+	clientHeld := strings.TrimSpace(req.GetCsrPem()) != ""
+	// A caller-held key can open a session, so the caller must be an admin or master.
+	if _, err := authorizePKI(ctx, req.OrgId, clientHeld); err != nil {
 		return nil, toStatusError(err)
 	}
 	orgCACert, orgCAKey, err := a.pkiSvc.LoadOrgCA(ctx, req.OrgId)
@@ -186,22 +189,36 @@ func (a *PKIAdapter) IssueMemberCert(ctx context.Context, req *pb.IssueMemberCer
 		return nil, toStatusError(err)
 	}
 
-	resp, err := a.pkiSvc.IssueMemberCert(ctx, &service.IssueMemberCertRequest{
-		MemberID:    req.MemberId,
-		MemberEmail: req.MemberEmail,
-		OrgID:       req.OrgId,
-		Role:        req.Role,
-		OrgCACert:   orgCACert,
-		OrgCAKey:    orgCAKey,
-	})
+	var resp *service.IssueMemberCertResponse
+	if clientHeld {
+		resp, err = a.pkiSvc.IssueMemberCertFromCSR(ctx, &service.IssueMemberCertFromCSRRequest{
+			MemberID:  req.MemberId,
+			OrgID:     req.OrgId,
+			Role:      req.Role,
+			CSRPEM:    req.CsrPem,
+			OrgCACert: orgCACert,
+			OrgCAKey:  orgCAKey,
+		})
+	} else {
+		resp, err = a.pkiSvc.IssueMemberCert(ctx, &service.IssueMemberCertRequest{
+			MemberID:    req.MemberId,
+			MemberEmail: req.MemberEmail,
+			OrgID:       req.OrgId,
+			Role:        req.Role,
+			OrgCACert:   orgCACert,
+			OrgCAKey:    orgCAKey,
+		})
+	}
 	if err != nil {
 		return nil, toStatusError(err)
 	}
 
-	// Create Org CA wrap for the new member so they can decrypt vault entries
-	memberPub, err := keys.ParseMemberCertPublicKey(resp.CertPEM)
-	if err == nil {
-		_ = a.pkiSvc.WrapOrgCAForMember(ctx, req.OrgId, req.MemberId, resp.SerialHex, memberPub, orgCAKey)
+	// The organization CA wrap is only for a key that stays on the server.
+	if !clientHeld {
+		memberPub, err := keys.ParseMemberCertPublicKey(resp.CertPEM)
+		if err == nil {
+			_ = a.pkiSvc.WrapOrgCAForMember(ctx, req.OrgId, req.MemberId, resp.SerialHex, memberPub, orgCAKey)
+		}
 	}
 
 	return &pb.IssueMemberCertResponse{

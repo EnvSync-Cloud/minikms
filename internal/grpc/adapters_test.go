@@ -19,6 +19,7 @@ import (
 	"github.com/envsync-cloud/minikms/internal/audit"
 	"github.com/envsync-cloud/minikms/internal/authn"
 	"github.com/envsync-cloud/minikms/internal/keys"
+	"github.com/envsync-cloud/minikms/internal/pki"
 	"github.com/envsync-cloud/minikms/internal/service"
 	"github.com/envsync-cloud/minikms/internal/store"
 	"github.com/envsync-cloud/minikms/internal/testutil"
@@ -501,6 +502,105 @@ func TestPKIAdapter_IssueMemberCert(t *testing.T) {
 	rec, err := store.GetCertificateBySerialWithKey(ctx, resp.SerialHex)
 	if err != nil || rec == nil || len(rec.EncryptedPrivateKey) == 0 {
 		t.Fatal("managed member private key was not stored")
+	}
+}
+
+func TestPKIAdapter_IssueMemberCertFromCSR(t *testing.T) {
+	adapter, store := setupPKIAdapterWithStore(t)
+	ctx := pkiPrincipal("org-pki-csr", "admin")
+	if _, err := adapter.CreateOrgCA(ctx, &pb.CreateOrgCARequest{
+		OrgId: "org-pki-csr", OrgName: "CSR Member Org",
+	}); err != nil {
+		t.Fatalf("CreateOrgCA: %v", err)
+	}
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject: pkix.Name{CommonName: "alice@example.com"},
+	}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
+	resp, err := adapter.IssueMemberCert(ctx, &pb.IssueMemberCertRequest{
+		MemberId: "member-csr", MemberEmail: "alice@example.com",
+		OrgId: "org-pki-csr", Role: "admin", CsrPem: string(csrPEM),
+	})
+	if err != nil {
+		t.Fatalf("IssueMemberCert: %v", err)
+	}
+	if resp.KeyPem != "" || resp.CertPem == "" || resp.SerialHex == "" {
+		t.Fatal("client-held member issuance returned key material or an empty certificate")
+	}
+	rec, err := store.GetCertificateBySerialWithKey(ctx, resp.SerialHex)
+	if err != nil || rec == nil {
+		t.Fatal("client-held member certificate was not stored")
+	}
+	if rec.CertType != "member" || len(rec.EncryptedPrivateKey) != 0 {
+		t.Fatalf("stored cert type=%s key_len=%d", rec.CertType, len(rec.EncryptedPrivateKey))
+	}
+	block, _ := pem.Decode([]byte(resp.CertPem))
+	if block == nil {
+		t.Fatal("certificate pem")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || pub.X.Cmp(key.X) != 0 || pub.Y.Cmp(key.Y) != 0 {
+		t.Fatal("certificate public key does not match the request")
+	}
+	if pki.ExtractOIDValue(cert, pki.OIDMemberID) != "member-csr" || pki.ExtractOIDValue(cert, pki.OIDOrgID) != "org-pki-csr" || pki.ExtractOIDValue(cert, pki.OIDRole) != "admin" {
+		t.Fatal("member identity was not taken from the request")
+	}
+}
+
+func TestPKIAdapter_IssueMemberCertFromCSR_MemberRejected(t *testing.T) {
+	adapter := setupPKIAdapter(t)
+	const orgID = "org-pki-csr-member"
+	if _, err := adapter.CreateOrgCA(pkiPrincipal(orgID, "admin"), &pb.CreateOrgCARequest{
+		OrgId: orgID, OrgName: "CSR Member Org",
+	}); err != nil {
+		t.Fatalf("CreateOrgCA: %v", err)
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject: pkix.Name{CommonName: "member@example.com"},
+	}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
+	_, err = adapter.IssueMemberCert(pkiPrincipal(orgID, "member"), &pb.IssueMemberCertRequest{
+		MemberId: "member-csr", MemberEmail: "member@example.com",
+		OrgId: orgID, Role: "admin", CsrPem: string(csrPEM),
+	})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("code = %v, want %v", status.Code(err), codes.PermissionDenied)
+	}
+}
+
+func TestPKIAdapter_IssueMemberCertFromCSR_Invalid(t *testing.T) {
+	adapter := setupPKIAdapter(t)
+	ctx := pkiPrincipal("org-pki-csr-bad", "admin")
+	if _, err := adapter.CreateOrgCA(ctx, &pb.CreateOrgCARequest{
+		OrgId: "org-pki-csr-bad", OrgName: "CSR Member Org",
+	}); err != nil {
+		t.Fatalf("CreateOrgCA: %v", err)
+	}
+	_, err := adapter.IssueMemberCert(ctx, &pb.IssueMemberCertRequest{
+		MemberId: "member-csr", MemberEmail: "alice@example.com",
+		OrgId: "org-pki-csr-bad", Role: "admin", CsrPem: "not-a-csr",
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("code = %v, want %v", status.Code(err), codes.InvalidArgument)
 	}
 }
 
