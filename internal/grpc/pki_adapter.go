@@ -68,7 +68,7 @@ func (a *PKIAdapter) bootstrapNewOrg(ctx context.Context, req *pb.CreateOrgCAReq
 	if req == nil {
 		req = &pb.CreateOrgCARequest{}
 	}
-	resp, cert, key, _, err := a.pkiSvc.CreateOrgCAFull(ctx, &service.CreateOrgCARequest{
+	resp, cert, key, created, err := a.pkiSvc.CreateOrgCAFull(ctx, &service.CreateOrgCARequest{
 		OrgID:   req.OrgId,
 		OrgName: req.OrgName,
 	})
@@ -76,10 +76,8 @@ func (a *PKIAdapter) bootstrapNewOrg(ctx context.Context, req *pb.CreateOrgCAReq
 		return nil, "", "", toStatusError(err)
 	}
 	out := &pb.CreateOrgCAResponse{CertPem: resp.CertPEM, SerialHex: resp.SerialHex}
-	// Existing organizations still need an admin session. The first CreateOrgCA
-	// is the only time one was minted, and the API cannot decrypt the stored
-	// member key until it has that session.
-	if a.bootstrap == nil || cert == nil || key == nil {
+	// A second call returns the existing CA and does not mint another admin session.
+	if !created || a.bootstrap == nil || cert == nil || key == nil {
 		return out, "", "", nil
 	}
 

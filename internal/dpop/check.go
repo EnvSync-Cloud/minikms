@@ -72,8 +72,8 @@ func (c *Checker) Apply(ctx context.Context, fullMethod string) (context.Context
 			}
 			return ctx, nil
 		case authn.KindService:
-			if c.Mode == ModeEnforce && userDataRead(fullMethod) {
-				log.Printf("dpop service read denied method=%s", fullMethod)
+			if c.Mode == ModeEnforce && userDataMethod(fullMethod) {
+				log.Printf("dpop service user-data denied method=%s", fullMethod)
 				return nil, status.Error(codes.PermissionDenied, "permission denied")
 			}
 			return ctx, nil

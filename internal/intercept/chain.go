@@ -12,6 +12,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
@@ -47,7 +48,12 @@ func ServerOptionsWithDPoP(validator TokenValidator, limiter Limiter, proofs *dp
 	return serverOptions(&chain{validator: validator, limiter: limiter, proofs: proofs})
 }
 
+const defaultServiceClientCN = "envsync-api"
+
 func serverOptions(c *chain) []grpc.ServerOption {
+	if c.serviceClientCN == "" {
+		c.serviceClientCN = defaultServiceClientCN
+	}
 	return []grpc.ServerOption{
 		grpc.ChainUnaryInterceptor(c.recoverUnary, c.authUnary, c.rateUnary),
 		grpc.ChainStreamInterceptor(c.recoverStream, c.authStream, c.rateStream),
@@ -55,9 +61,10 @@ func serverOptions(c *chain) []grpc.ServerOption {
 }
 
 type chain struct {
-	validator TokenValidator
-	limiter   Limiter
-	proofs    *dpop.Checker
+	validator       TokenValidator
+	limiter         Limiter
+	proofs          *dpop.Checker
+	serviceClientCN string
 }
 
 // bearerClaims accepts auth.Claims (org_id) and session tokens (org).
@@ -83,10 +90,7 @@ func isPreAuth(fullMethod string) bool {
 	case healthpb.Health_Check_FullMethodName,
 		pb.SessionService_IssueSessionChallenge_FullMethodName,
 		// CreateSession is the proto RPC that performs CreateSessionByCert.
-		pb.SessionService_CreateSession_FullMethodName,
-		// CreateOrgCA bootstraps an organization before any member session exists.
-		// IssueMemberCert, RevokeCert, and InstallOrgCA stay authenticated.
-		pb.PKIService_CreateOrgCA_FullMethodName:
+		pb.SessionService_CreateSession_FullMethodName:
 		return true
 	default:
 		return false
@@ -156,6 +160,16 @@ func (c *chain) rateStream(srv any, ss grpc.ServerStream, info *grpc.StreamServe
 }
 
 func (c *chain) authenticate(ctx context.Context, fullMethod string) (context.Context, error) {
+	if fullMethod == pb.PKIService_CreateOrgCA_FullMethodName {
+		name := c.serviceClientCN
+		if name == "" {
+			name = defaultServiceClientCN
+		}
+		if !verifiedServiceClient(ctx, name) {
+			return nil, status.Error(codes.Unauthenticated, "unauthenticated")
+		}
+		return ctx, nil
+	}
 	if isPreAuth(fullMethod) {
 		return ctx, nil
 	}
@@ -208,6 +222,30 @@ func bearerToken(ctx context.Context) (string, error) {
 		return "", errors.New("empty authorization")
 	}
 	return token, nil
+}
+
+func verifiedServiceClient(ctx context.Context, name string) bool {
+	if name == "" {
+		return false
+	}
+	caller, ok := peer.FromContext(ctx)
+	if !ok {
+		return false
+	}
+	info, ok := caller.AuthInfo.(credentials.TLSInfo)
+	if !ok || len(info.State.VerifiedChains) == 0 || len(info.State.VerifiedChains[0]) == 0 {
+		return false
+	}
+	cert := info.State.VerifiedChains[0][0]
+	if cert.Subject.CommonName == name {
+		return true
+	}
+	for _, dns := range cert.DNSNames {
+		if dns == name {
+			return true
+		}
+	}
+	return false
 }
 
 func parseBearerClaims(raw string) (*bearerClaims, error) {
