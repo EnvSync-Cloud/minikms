@@ -59,11 +59,14 @@ type Checker struct {
 }
 
 // Apply checks user-data calls. Other methods keep the session principal.
-// monitor records a failure and still calls the handler. enforce rejects it.
+// A service session on a user-data call is checked the same way when the mode
+// is monitor or enforce. monitor records a failure and still calls the handler.
+// enforce rejects a missing or invalid proof.
 func (c *Checker) Apply(ctx context.Context, fullMethod string) (context.Context, error) {
 	if c == nil {
 		return ctx, nil
 	}
+	serviceUserData := false
 	if principal, ok := authn.FromContext(ctx); ok {
 		switch principal.Kind {
 		case authn.KindMachine:
@@ -72,14 +75,13 @@ func (c *Checker) Apply(ctx context.Context, fullMethod string) (context.Context
 			}
 			return ctx, nil
 		case authn.KindService:
-			if c.Mode == ModeEnforce && userDataMethod(fullMethod) {
-				log.Printf("dpop service user-data denied method=%s", fullMethod)
-				return nil, status.Error(codes.PermissionDenied, "permission denied")
+			if !userDataMethod(fullMethod) || c.Mode == ModeOff {
+				return ctx, nil
 			}
-			return ctx, nil
+			serviceUserData = true
 		}
 	}
-	if c.Mode == ModeOff || !userDataMethod(fullMethod) {
+	if !serviceUserData && (c.Mode == ModeOff || !userDataMethod(fullMethod)) {
 		return ctx, nil
 	}
 	next, reason, err := c.evaluate(ctx, fullMethod)
@@ -93,6 +95,9 @@ func (c *Checker) Apply(ctx context.Context, fullMethod string) (context.Context
 	}
 	if errors.Is(err, ErrStore) {
 		return nil, status.Error(codes.Unavailable, "unauthenticated")
+	}
+	if serviceUserData {
+		return nil, status.Error(codes.PermissionDenied, "permission denied")
 	}
 	return nil, status.Error(codes.Unauthenticated, "unauthenticated")
 }
