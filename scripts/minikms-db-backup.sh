@@ -107,7 +107,7 @@ trap 'rm -f "$pgpass"' EXIT
 db_url=$(MINIKMS_DB_URL="$MINIKMS_DB_URL" python3 - "$pgpass" <<'PY'
 import os
 import sys
-from urllib.parse import parse_qsl, unquote, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote
 
 url = os.environ["MINIKMS_DB_URL"]
 pgpass_path = sys.argv[1]
@@ -118,6 +118,8 @@ def esc(value):
 def write_pgpass(hosts, database, user, password):
     if not password:
         return
+    if "\n" in password or "\r" in password:
+        raise SystemExit("password cannot be stored in a pgpass record")
     if not database:
         database = user or "*"
     if not user:
@@ -164,7 +166,9 @@ def split_hosts(hostspec):
             i = stop
         if i < len(hostspec) and hostspec[i] == ",":
             i += 1
-    return hosts
+            if i == len(hostspec):
+                hosts.append(("", "*"))
+    return [(unquote(host), port) for host, port in hosts]
 
 def parse_conninfo(text):
     parts = []
@@ -205,10 +209,17 @@ def parse_conninfo(text):
                 i += 1
             value = "".join(chars)
         else:
-            start = i
-            while i < n and not text[i].isspace():
+            chars = []
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    chars.append(text[i + 1])
+                    i += 2
+                    continue
+                if text[i].isspace():
+                    break
+                chars.append(text[i])
                 i += 1
-            value = text[start:i]
+            value = "".join(chars)
         parts.append((key, value))
     return parts
 
@@ -217,23 +228,62 @@ def quote_conninfo(value):
         return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
     return value
 
-if "://" in url:
-    parsed = urlparse(url)
-    netloc = parsed.netloc
-    if "@" in netloc:
-        userinfo, hostspec = netloc.rsplit("@", 1)
+def pair_ports(hosts, port_value):
+    ports = [part or "*" for part in port_value.split(",")]
+    if not hosts:
+        return [("*", ports[0] if len(ports) == 1 else "*")]
+    if len(ports) == 1:
+        return [(host, ports[0]) for host, _port in hosts]
+    paired = []
+    for index, (host, _port) in enumerate(hosts):
+        port = ports[index] if index < len(ports) else "*"
+        paired.append((host, port))
+    return paired
+
+def strip_query(query):
+    kept = []
+    for part in query.split("&"):
+        if not part:
+            continue
+        key = unquote(part.split("=", 1)[0])
+        if key in ("password", "passfile"):
+            continue
+        kept.append(part)
+    return "&".join(kept)
+
+if url.startswith("postgresql://") or url.startswith("postgres://"):
+    scheme, rest = url.split("://", 1)
+    query = ""
+    if "?" in rest:
+        rest, query = rest.split("?", 1)
+    if rest.startswith("/"):
+        authority, path = "", rest
     else:
-        userinfo, hostspec = "", netloc
+        slash = len(rest)
+        depth = 0
+        for index, char in enumerate(rest):
+            if char == "[":
+                depth += 1
+            elif char == "]":
+                depth = max(0, depth - 1)
+            elif char == "/" and depth == 0:
+                slash = index
+                break
+        authority, path = rest[:slash], rest[slash:]
+    if "@" in authority:
+        userinfo, hostspec = authority.rsplit("@", 1)
+    else:
+        userinfo, hostspec = "", authority
     if ":" in userinfo:
         raw_user, raw_password = userinfo.split(":", 1)
     else:
         raw_user, raw_password = userinfo, ""
     user = unquote(raw_user)
     password = unquote(raw_password)
-    database = unquote(parsed.path.lstrip("/").split("?", 1)[0])
+    database = unquote(path.lstrip("/").split("?", 1)[0])
     hosts = split_hosts(hostspec) if hostspec else []
-    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
-        if key == "dbname" or key == "database":
+    for key, value in parse_qsl(query, keep_blank_values=True):
+        if key in ("dbname", "database"):
             database = value
         elif key == "user":
             user = value
@@ -241,13 +291,15 @@ if "://" in url:
             password = value
         elif key == "host":
             hosts = split_hosts(value)
-        elif key == "port" and hosts:
-            hosts = [(host, value or "*") for host, _port in hosts]
+        elif key == "port":
+            hosts = pair_ports(hosts, value)
     if not database:
         database = user
     write_pgpass(hosts, database, user, password)
-    rebuilt = f"{raw_user}@{hostspec}" if raw_user else hostspec
-    print(urlunparse((parsed.scheme, rebuilt, parsed.path, "", parsed.query, "")))
+    rebuilt_authority = f"{raw_user}@{hostspec}" if raw_user else hostspec
+    shown_query = strip_query(query)
+    suffix = f"?{shown_query}" if shown_query else ""
+    print(f"{scheme}://{rebuilt_authority}{path}{suffix}")
 else:
     parts = parse_conninfo(url)
     fields = {key: value for key, value in parts}
@@ -256,20 +308,18 @@ else:
     database = fields.get("dbname", fields.get("database", "")) or user
     hosts = split_hosts(fields["host"]) if fields.get("host") else []
     if fields.get("port"):
-        if hosts:
-            hosts = [(host, fields["port"]) for host, _port in hosts]
-        else:
-            hosts = [("*", fields["port"])]
+        hosts = pair_ports(hosts, fields["port"])
     write_pgpass(hosts, database, user, password)
     print(" ".join(
         f"{key}={quote_conninfo(value)}"
         for key, value in parts
-        if key != "password"
+        if key not in ("password", "passfile")
     ))
 PY
 )
 if [[ -s "$pgpass" ]]; then
   export PGPASSFILE="$pgpass"
+  unset PGPASSWORD
 fi
 
 # The passphrase prompt uses the controlling terminal, not the dump stream.
