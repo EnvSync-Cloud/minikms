@@ -186,7 +186,7 @@ func (s *PostgresStore) ClaimBootstrapSession(ctx context.Context, orgID string,
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	var inserted string
 	err = tx.QueryRow(ctx,
