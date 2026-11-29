@@ -32,7 +32,9 @@ type Config struct {
 	TLSKey            string `envconfig:"MINIKMS_TLS_KEY"`
 	TLSCAFile         string `envconfig:"MINIKMS_TLS_CA_FILE"`
 
-	// Rate limiting
+	// Rate limiting. PerSecond is the sustained refill. Burst is the bucket
+	// capacity. A cold bucket starts full, so a quiet caller may use Burst
+	// immediately and then continues at PerSecond.
 	RateLimitPerSecond int `envconfig:"MINIKMS_RATE_LIMIT_PER_SECOND" default:"100"`
 	RateLimitBurst     int `envconfig:"MINIKMS_RATE_LIMIT_BURST" default:"200"`
 
