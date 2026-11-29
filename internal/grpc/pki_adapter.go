@@ -3,6 +3,7 @@ package grpc
 import (
 	"context"
 	"encoding/pem"
+	"strings"
 
 	pb "github.com/envsync-cloud/minikms/api/proto/minikms/v1"
 	"github.com/envsync-cloud/minikms/internal/authn"
@@ -186,14 +187,26 @@ func (a *PKIAdapter) IssueMemberCert(ctx context.Context, req *pb.IssueMemberCer
 		return nil, toStatusError(err)
 	}
 
-	resp, err := a.pkiSvc.IssueMemberCert(ctx, &service.IssueMemberCertRequest{
-		MemberID:    req.MemberId,
-		MemberEmail: req.MemberEmail,
-		OrgID:       req.OrgId,
-		Role:        req.Role,
-		OrgCACert:   orgCACert,
-		OrgCAKey:    orgCAKey,
-	})
+	var resp *service.IssueMemberCertResponse
+	if strings.TrimSpace(req.CsrPem) != "" {
+		resp, err = a.pkiSvc.IssueMemberCertFromCSR(ctx, &service.IssueMemberCertFromCSRRequest{
+			MemberID:  req.MemberId,
+			OrgID:     req.OrgId,
+			Role:      req.Role,
+			CSRPEM:    req.CsrPem,
+			OrgCACert: orgCACert,
+			OrgCAKey:  orgCAKey,
+		})
+	} else {
+		resp, err = a.pkiSvc.IssueMemberCert(ctx, &service.IssueMemberCertRequest{
+			MemberID:    req.MemberId,
+			MemberEmail: req.MemberEmail,
+			OrgID:       req.OrgId,
+			Role:        req.Role,
+			OrgCACert:   orgCACert,
+			OrgCAKey:    orgCAKey,
+		})
+	}
 	if err != nil {
 		return nil, toStatusError(err)
 	}
