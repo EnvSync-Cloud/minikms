@@ -5,6 +5,7 @@ package memberkey
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -17,7 +18,10 @@ import (
 	"github.com/envsync-cloud/minikms/internal/keys"
 )
 
-const certTypeMember = "member"
+const (
+	certTypeMember = "member"
+	certTypeOrgCA  = "org_intermediate_ca"
+)
 
 // Mode selects a wrap-member-keys run.
 type Mode int
@@ -41,8 +45,12 @@ var (
 	ErrVerifyFailed = errors.New("member key wrap aborted because a wrapped row did not open to the same key material; no rows were updated")
 
 	// ErrNoWrappedAnchor means --confirm would rewrite legacy rows without an
-	// existing envelope that opens under this root key.
-	ErrNoWrappedAnchor = errors.New("member key wrap refused: no existing wrapped member key opened with this root key, so the configuration was not checked; no rows were updated")
+	// existing member envelope or organization CA key that opens under this root key.
+	ErrNoWrappedAnchor = errors.New("member key wrap refused: no existing wrapped member key or organization CA key opened with this root key, so the configuration was not checked; no rows were updated")
+
+	// ErrOrgCAUnwrapFailed means an organization CA row that opened before the
+	// member updates no longer opens to the same key. No rows are updated.
+	ErrOrgCAUnwrapFailed = errors.New("member key wrap aborted because an organization CA row no longer opens; no rows were updated")
 )
 
 // Row is one certificate record needed to classify member key material.
@@ -107,6 +115,14 @@ type tally struct {
 	empty            int
 	skipped          int
 	failed           int
+	orgCAAnchors     []orgCAAnchor
+}
+
+// orgCAAnchor is an organization CA row that opened under this root key.
+// The public key is kept so a later read can confirm the same key still opens.
+type orgCAAnchor struct {
+	id  string
+	pub ecdsa.PublicKey
 }
 
 func (t *tally) addRaw(active bool) {
@@ -204,6 +220,7 @@ func ParseMode(args []string, stderr io.Writer) (Mode, error) {
 		_, _ = fmt.Fprintf(out, "The default is a read-only dry run that prints counts only.\n")
 		_, _ = fmt.Fprintf(out, "--confirm wraps member rows in one transaction, re-opens each wrapped row, and prints the same counts.\n")
 		_, _ = fmt.Fprintf(out, "Already-wrapped member rows are skipped, so a second --confirm is a no-op.\n")
+		_, _ = fmt.Fprintf(out, "Organization CA rows and other non-member rows are not updated.\n")
 		_, _ = fmt.Fprintf(out, "--check prints a read-only leftover report.\n\n")
 		_, _ = fmt.Fprintf(out, "A member row is active when status is \"active\" and expires_at is after the run time.\n")
 		_, _ = fmt.Fprintf(out, "Revoked, expired, pending, and any other status are non-active, as is an active row whose expires_at is at or before the run time.\n\n")
@@ -302,10 +319,16 @@ func apply(ctx context.Context, tx Tx, mgr *keys.OrgKeyManager, mode Mode, now t
 	if counted.failed > 0 {
 		return counted, fmt.Errorf("%w: failed=%d", ErrClassificationFailed, counted.failed)
 	}
-	if len(jobs) > 0 && counted.wrapped == 0 {
+	// A wrapped member key is the usual configuration check. When every member
+	// row is still raw, an organization CA key that opens is enough. Either way
+	// those organization CA rows are not rewritten.
+	if len(jobs) > 0 && counted.wrapped == 0 && len(counted.orgCAAnchors) == 0 {
 		return counted, ErrNoWrappedAnchor
 	}
 	if err := wrapJobs(ctx, tx, jobs, cache, &scrub); err != nil {
+		return counted, err
+	}
+	if err := confirmOrgCAStillOpens(ctx, tx, mgr, cache, &scrub, counted.orgCAAnchors); err != nil {
 		return counted, err
 	}
 	return counted, nil
@@ -317,6 +340,9 @@ func classify(rows []Row, mgr *keys.OrgKeyManager, mode Mode, now time.Time, scr
 	var jobs []wrapJob
 	for _, row := range rows {
 		if row.CertType != certTypeMember {
+			if pub, ok := openOrgCAPublic(row, mgr, cache, scrub); ok {
+				counted.orgCAAnchors = append(counted.orgCAAnchors, orgCAAnchor{id: row.ID, pub: pub})
+			}
 			counted.skipped++
 			continue
 		}
@@ -385,6 +411,64 @@ func wrapJobs(ctx context.Context, tx Tx, jobs []wrapJob, cache map[string][]byt
 		scrub.track(opened)
 		if subtle.ConstantTimeCompare(opened, job.plain) != 1 {
 			return ErrVerifyFailed
+		}
+	}
+	return nil
+}
+
+// orgCAKeyAAD matches the organization CA envelope associated data.
+// It is not the member-key associated data.
+func orgCAKeyAAD(orgID, serial string) string {
+	return "org-ca-key:" + orgID + ":" + serial
+}
+
+// openOrgCAPublic opens an organization CA row with the organization CA
+// associated data. Non-matching rows, including member rows, return false.
+// The caller must zeroize plaintext tracked on scrub.
+func openOrgCAPublic(row Row, mgr *keys.OrgKeyManager, cache map[string][]byte, scrub *secretBufs) (ecdsa.PublicKey, bool) {
+	var zero ecdsa.PublicKey
+	if row.CertType != certTypeOrgCA || len(row.EncryptedPrivateKey) == 0 {
+		return zero, false
+	}
+	orgKey, err := cachedOrgKey(mgr, cache, scrub, row.OrgID)
+	if err != nil {
+		return zero, false
+	}
+	plain, err := crypto.Decrypt(orgKey, row.EncryptedPrivateKey, []byte(orgCAKeyAAD(row.OrgID, row.SerialNumber)))
+	if err != nil {
+		crypto.ZeroizeBytes(plain)
+		return zero, false
+	}
+	scrub.track(plain)
+	key, err := crypto.UnmarshalECPrivateKey(plain)
+	if err != nil {
+		return zero, false
+	}
+	return key.PublicKey, true
+}
+
+// confirmOrgCAStillOpens re-reads organization CA rows after member updates and
+// requires each one that opened earlier to open to the same public key.
+func confirmOrgCAStillOpens(ctx context.Context, tx Tx, mgr *keys.OrgKeyManager, cache map[string][]byte, scrub *secretBufs, anchors []orgCAAnchor) error {
+	if len(anchors) == 0 {
+		return nil
+	}
+	rows, err := tx.ListCertificates(ctx)
+	if err != nil {
+		return err
+	}
+	opened := make(map[string]ecdsa.PublicKey, len(rows))
+	for _, row := range rows {
+		pub, ok := openOrgCAPublic(row, mgr, cache, scrub)
+		if !ok {
+			continue
+		}
+		opened[row.ID] = pub
+	}
+	for _, anchor := range anchors {
+		pub, ok := opened[anchor.id]
+		if !ok || !pub.Equal(&anchor.pub) {
+			return ErrOrgCAUnwrapFailed
 		}
 	}
 	return nil
