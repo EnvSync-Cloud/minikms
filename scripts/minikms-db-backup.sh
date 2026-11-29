@@ -107,7 +107,7 @@ trap 'rm -f "$pgpass"' EXIT
 db_url=$(MINIKMS_DB_URL="$MINIKMS_DB_URL" python3 - "$pgpass" <<'PY'
 import os
 import sys
-from urllib.parse import parse_qsl, unquote
+from urllib.parse import unquote
 
 url = os.environ["MINIKMS_DB_URL"]
 pgpass_path = sys.argv[1]
@@ -240,13 +240,28 @@ def pair_ports(hosts, port_value):
         paired.append((host, port))
     return paired
 
-def strip_query(query):
+def query_pairs(query):
+    pairs = []
+    for part in query.split("&"):
+        if not part:
+            continue
+        if "=" in part:
+            key, value = part.split("=", 1)
+        else:
+            key, value = part, ""
+        pairs.append((unquote(key), unquote(value)))
+    return pairs
+
+def strip_query(query, drop_passfile):
+    banned = {"password"}
+    if drop_passfile:
+        banned.add("passfile")
     kept = []
     for part in query.split("&"):
         if not part:
             continue
         key = unquote(part.split("=", 1)[0])
-        if key in ("password", "passfile"):
+        if key in banned:
             continue
         kept.append(part)
     return "&".join(kept)
@@ -282,7 +297,7 @@ if url.startswith("postgresql://") or url.startswith("postgres://"):
     password = unquote(raw_password)
     database = unquote(path.lstrip("/").split("?", 1)[0])
     hosts = split_hosts(hostspec) if hostspec else []
-    for key, value in parse_qsl(query, keep_blank_values=True):
+    for key, value in query_pairs(query):
         if key in ("dbname", "database"):
             database = value
         elif key == "user":
@@ -297,7 +312,7 @@ if url.startswith("postgresql://") or url.startswith("postgres://"):
         database = user
     write_pgpass(hosts, database, user, password)
     rebuilt_authority = f"{raw_user}@{hostspec}" if raw_user else hostspec
-    shown_query = strip_query(query)
+    shown_query = strip_query(query, bool(password))
     suffix = f"?{shown_query}" if shown_query else ""
     print(f"{scheme}://{rebuilt_authority}{path}{suffix}")
 else:
@@ -310,10 +325,13 @@ else:
     if fields.get("port"):
         hosts = pair_ports(hosts, fields["port"])
     write_pgpass(hosts, database, user, password)
+    hidden = {"password"}
+    if password:
+        hidden.add("passfile")
     print(" ".join(
         f"{key}={quote_conninfo(value)}"
         for key, value in parts
-        if key not in ("password", "passfile")
+        if key not in hidden
     ))
 PY
 )
