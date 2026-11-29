@@ -475,22 +475,84 @@ func GenerateNonce() ([]byte, error) {
 
 // IssueBootstrapSession issues a session for a managed member whose private key
 // stays on the server. It is not exposed as an RPC.
-// BootstrapGrantUsed reports a live bootstrap session for this member.
-func (s *SessionService) BootstrapGrantUsed(ctx context.Context, memberID, orgID string) (bool, error) {
-	if memberID == "" || orgID == "" {
+// BootstrapGrantUsed reports a durable bootstrap grant. Expiry and revocation do not clear it.
+func (s *SessionService) BootstrapGrantUsed(ctx context.Context, _, orgID string) (bool, error) {
+	if orgID == "" {
 		return false, invalidArgument("bootstrap grant fields are required")
 	}
-	tokens, err := s.policyStore.GetTokensBySubject(ctx, orgID, auth.HashSubject(memberID))
+	grants, ok := s.registry.(interface {
+		BootstrapGrantUsed(context.Context, string) (bool, error)
+	})
+	if !ok {
+		return false, nil
+	}
+	used, err := grants.BootstrapGrantUsed(ctx, orgID)
 	if err != nil {
 		return false, internalError("failed to check bootstrap grant", err)
 	}
-	now := time.Now()
-	for _, token := range tokens {
-		if !token.Revoked && token.ExpiresAt.After(now) {
-			return true, nil
-		}
+	return used, nil
+}
+
+// ClaimBootstrapSession stores the one-time grant and the session in one transaction.
+func (s *SessionService) ClaimBootstrapSession(ctx context.Context, memberID, orgID, role, certSerial string) (string, bool, error) {
+	if memberID == "" || orgID == "" || role == "" || certSerial == "" {
+		return "", false, invalidArgument("bootstrap session fields are required")
 	}
-	return false, nil
+	claimer, ok := s.registry.(interface {
+		ClaimBootstrapSession(context.Context, string, *auth.TokenEntry) (bool, error)
+	})
+	if !ok {
+		return "", false, internalError("bootstrap grant store is not configured", nil)
+	}
+	scopes := s.resolveScopes(nil, role)
+	policy, err := s.policyStore.GetOrgSecurityPolicy(ctx, orgID)
+	if err != nil {
+		return "", false, internalError("failed to get org security policy", err)
+	}
+	ttl := time.Duration(policy.SessionDurationSec) * time.Second
+	if ttl == 0 {
+		ttl = s.defaultTTL
+	}
+	now := time.Now()
+	expiresAt := now.Add(ttl)
+	jti := uuid.New().String()
+	claims := SessionClaims{
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        jti,
+			Subject:   memberID,
+			Issuer:    s.issuer,
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(expiresAt),
+		},
+		OrgID:      orgID,
+		Role:       role,
+		CertSerial: certSerial,
+		Scopes:     scopes,
+		Kind:       authn.KindService,
+	}
+	signed, err := jwt.NewWithClaims(jwt.SigningMethodES256, claims).SignedString(s.signingKey)
+	if err != nil {
+		return "", false, internalError("failed to sign session token", err)
+	}
+	entry := &auth.TokenEntry{
+		JTI:         jti,
+		SubjectHash: auth.HashSubject(memberID),
+		JWTHash:     auth.HashJWT(signed),
+		IssuedAt:    now,
+		ExpiresAt:   expiresAt,
+		CertSerial:  certSerial,
+		Scopes:      scopes,
+	}
+	claimed, err := claimer.ClaimBootstrapSession(ctx, orgID, entry)
+	if err != nil {
+		return "", false, internalError("failed to store bootstrap grant", err)
+	}
+	if !claimed {
+		return "", false, nil
+	}
+	_ = s.auditLogger.Log(ctx, orgID, "session_created", memberID,
+		fmt.Sprintf("Bootstrap session created (jti: %s, cert: %s)", jti, certSerial), "")
+	return signed, true, nil
 }
 
 func (s *SessionService) IssueBootstrapSession(ctx context.Context, memberID, orgID, role, certSerial string) (string, error) {

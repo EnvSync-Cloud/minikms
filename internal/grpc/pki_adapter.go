@@ -26,6 +26,7 @@ const (
 // on the server. *service.SessionService implements it.
 type BootstrapSessionIssuer interface {
 	IssueBootstrapSession(ctx context.Context, memberID, orgID, role, certSerial string) (string, error)
+	ClaimBootstrapSession(ctx context.Context, memberID, orgID, role, certSerial string) (token string, claimed bool, err error)
 }
 
 // bootstrapGrant reports whether this org already has a live bootstrap session.
@@ -110,9 +111,12 @@ func (a *PKIAdapter) bootstrapNewOrg(ctx context.Context, req *pb.CreateOrgCAReq
 	if pub, pubErr := keys.ParseMemberCertPublicKey(issued.CertPEM); pubErr == nil {
 		_ = a.pkiSvc.WrapOrgCAForMember(ctx, req.OrgId, memberID, issued.SerialHex, pub, key)
 	}
-	token, err := a.bootstrap.IssueBootstrapSession(ctx, memberID, req.OrgId, "admin", issued.SerialHex)
+	token, claimed, err := a.bootstrap.ClaimBootstrapSession(ctx, memberID, req.OrgId, "admin", issued.SerialHex)
 	if err != nil {
 		return nil, "", "", toStatusError(err)
+	}
+	if !claimed {
+		return out, "", "", nil
 	}
 	if token == "" || issued.SerialHex == "" {
 		return nil, "", "", status.Error(codes.Internal, "internal server error")

@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -871,6 +872,7 @@ func TestCreateOrgCABootstrapSessionOnce(t *testing.T) {
 }
 
 type fakeBootstrapIssuer struct {
+	mu    sync.Mutex
 	token string
 	calls int
 	orgID string
@@ -880,22 +882,34 @@ type fakeBootstrapIssuer struct {
 }
 
 func (f *fakeBootstrapIssuer) BootstrapGrantUsed(context.Context, string, string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.used, nil
 }
 
-func (f *fakeBootstrapIssuer) IssueBootstrapSession(_ context.Context, memberID, orgID, role, certSerial string) (string, error) {
+func (f *fakeBootstrapIssuer) IssueBootstrapSession(ctx context.Context, memberID, orgID, role, certSerial string) (string, error) {
+	token, _, err := f.ClaimBootstrapSession(ctx, memberID, orgID, role, certSerial)
+	return token, err
+}
+
+func (f *fakeBootstrapIssuer) ClaimBootstrapSession(_ context.Context, memberID, orgID, role, certSerial string) (string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls++
 	f.orgID = orgID
 	f.role = role
 	if memberID == "" || certSerial == "" {
-		return "", status.Error(codes.InvalidArgument, "missing bootstrap member")
+		return "", false, status.Error(codes.InvalidArgument, "missing bootstrap member")
 	}
 	if f.fail {
 		f.fail = false
-		return "", status.Error(codes.Unavailable, "unavailable")
+		return "", false, status.Error(codes.Unavailable, "unavailable")
+	}
+	if f.used {
+		return "", false, nil
 	}
 	f.used = true
-	return f.token, nil
+	return f.token, true, nil
 }
 
 func signCSRAsCA(t *testing.T, csrPEM string, parent *x509.Certificate, parentKey *ecdsa.PrivateKey) string {
