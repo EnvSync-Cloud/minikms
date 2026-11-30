@@ -234,6 +234,48 @@ func (s *PostgresStore) RecoverBootstrapSession(ctx context.Context, orgID strin
 	return token, memberSerial, true, nil
 }
 
+// ReplaceBootstrapSession revokes the previous jti and stores a new sealed session
+// on the existing grant. It does not create a second grant.
+func (s *PostgresStore) ReplaceBootstrapSession(ctx context.Context, orgID, oldJTI string, entry *auth.TokenEntry, sealedToken []byte) error {
+	if orgID == "" || entry == nil || entry.JTI == "" || len(sealedToken) == 0 {
+		return fmt.Errorf("bootstrap session replacement is incomplete")
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM org_bootstrap_grants WHERE org_id = $1)`, orgID).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("bootstrap grant is missing")
+	}
+	if oldJTI != "" {
+		if _, err := tx.Exec(ctx, `UPDATE token_registry SET revoked = true WHERE jti = $1`, oldJTI); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO token_registry (jti, subject_hash, jwt_hash, issued_at, expires_at, revoked, cert_serial, scopes)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		entry.JTI, entry.SubjectHash, entry.JWTHash, entry.IssuedAt, entry.ExpiresAt, entry.Revoked, entry.CertSerial, entry.Scopes); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx,
+		`UPDATE org_bootstrap_grants SET session_token = $2, member_serial = $3 WHERE org_id = $1`,
+		orgID, sealedToken, entry.CertSerial)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("bootstrap grant is missing")
+	}
+	return tx.Commit(ctx)
+}
+
 func (s *PostgresStore) BootstrapGrantUsed(ctx context.Context, orgID string) (bool, error) {
 	var used bool
 	err := s.pool.QueryRow(ctx,

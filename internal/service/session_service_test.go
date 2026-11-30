@@ -12,12 +12,15 @@ import (
 	"encoding/asn1"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/envsync-cloud/minikms/internal/audit"
 	"github.com/envsync-cloud/minikms/internal/auth"
@@ -30,10 +33,11 @@ import (
 // --- Test mocks ---
 
 type mockTokenRegistry struct {
-	mu       sync.RWMutex
-	tokens   map[string]*auth.TokenEntry
-	grantOrg string
-	sealed   []byte
+	mu           sync.RWMutex
+	tokens       map[string]*auth.TokenEntry
+	grantOrg     string
+	memberSerial string
+	sealed       []byte
 }
 
 func newMockTokenRegistry() *mockTokenRegistry {
@@ -79,6 +83,7 @@ func (m *mockTokenRegistry) ClaimBootstrapSession(_ context.Context, orgID strin
 		return false, nil
 	}
 	m.grantOrg = orgID
+	m.memberSerial = entry.CertSerial
 	m.sealed = append([]byte(nil), sealed...)
 	cp := *entry
 	m.tokens[entry.JTI] = &cp
@@ -91,7 +96,25 @@ func (m *mockTokenRegistry) RecoverBootstrapSession(context.Context, string) ([]
 	if m.grantOrg == "" {
 		return nil, "", false, nil
 	}
-	return append([]byte(nil), m.sealed...), "abc123", true, nil
+	return append([]byte(nil), m.sealed...), m.memberSerial, true, nil
+}
+
+func (m *mockTokenRegistry) ReplaceBootstrapSession(_ context.Context, orgID, oldJTI string, entry *auth.TokenEntry, sealed []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.grantOrg != orgID {
+		return fmt.Errorf("bootstrap grant is missing")
+	}
+	if oldJTI != "" {
+		if previous, ok := m.tokens[oldJTI]; ok {
+			previous.Revoked = true
+		}
+	}
+	cp := *entry
+	m.tokens[entry.JTI] = &cp
+	m.sealed = append([]byte(nil), sealed...)
+	m.memberSerial = entry.CertSerial
+	return nil
 }
 
 func (m *mockTokenRegistry) BootstrapGrantUsed(context.Context, string) (bool, error) {
@@ -297,6 +320,99 @@ func TestClaimBootstrapSessionDoesNotStorePlaintext(t *testing.T) {
 	if err != nil || !found || recovered != token || serial != "abc123" {
 		t.Fatalf("recover token match=%v serial=%q found=%v err=%v", recovered == token, serial, found, err)
 	}
+}
+
+func TestRecoverBootstrapSessionReplacesExpiredToken(t *testing.T) {
+	svc, registry, certStore, _ := setupTestSessionService(t)
+	attachBootstrapKey(t, svc)
+	storeActiveBootstrapCert(t, certStore, "org-1", "abc123")
+	token, claimed, err := svc.ClaimBootstrapSession(context.Background(), "member-1", "org-1", "admin", "abc123")
+	if err != nil || !claimed {
+		t.Fatalf("claim claimed=%v err=%v", claimed, err)
+	}
+	oldJTI := jwtID(t, token)
+	registry.mu.Lock()
+	registry.tokens[oldJTI].ExpiresAt = time.Now().Add(-time.Minute)
+	registry.mu.Unlock()
+
+	recovered, serial, found, err := svc.RecoverBootstrapSession(context.Background(), "org-1")
+	if err != nil || !found || recovered == token || serial != "abc123" {
+		t.Fatalf("recover match=%v serial=%q found=%v err=%v", recovered == token, serial, found, err)
+	}
+	registry.mu.RLock()
+	revoked := registry.tokens[oldJTI].Revoked
+	registry.mu.RUnlock()
+	if !revoked {
+		t.Fatal("expired bootstrap jti was not revoked")
+	}
+	again, againSerial, againFound, err := svc.RecoverBootstrapSession(context.Background(), "org-1")
+	if err != nil || !againFound || again != recovered || againSerial != "abc123" {
+		t.Fatalf("second recover match=%v serial=%q found=%v err=%v", again == recovered, againSerial, againFound, err)
+	}
+}
+
+func TestRecoverBootstrapSessionDoesNotReplaceInactiveCert(t *testing.T) {
+	svc, registry, certStore, _ := setupTestSessionService(t)
+	attachBootstrapKey(t, svc)
+	storeActiveBootstrapCert(t, certStore, "org-1", "abc123")
+	token, claimed, err := svc.ClaimBootstrapSession(context.Background(), "member-1", "org-1", "admin", "abc123")
+	if err != nil || !claimed {
+		t.Fatalf("claim claimed=%v err=%v", claimed, err)
+	}
+	oldJTI := jwtID(t, token)
+	registry.mu.Lock()
+	registry.tokens[oldJTI].ExpiresAt = time.Now().Add(-time.Minute)
+	registry.mu.Unlock()
+	certStore.mu.Lock()
+	certStore.certs["abc123"].Status = "revoked"
+	certStore.mu.Unlock()
+
+	_, _, found, err := svc.RecoverBootstrapSession(context.Background(), "org-1")
+	var domain *DomainError
+	if !errors.As(err, &domain) || domain.Kind != ErrorFailedPrecondition || found {
+		t.Fatalf("recover found=%v err=%v", found, err)
+	}
+	registry.mu.RLock()
+	revoked := registry.tokens[oldJTI].Revoked
+	registry.mu.RUnlock()
+	if revoked {
+		t.Fatal("inactive certificate revoked the existing session")
+	}
+}
+
+func attachBootstrapKey(t *testing.T, svc *SessionService) {
+	t.Helper()
+	holder := keys.NewRootKeyHolder()
+	if err := holder.Load("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"); err != nil {
+		t.Fatal(err)
+	}
+	svc.SetOrgKeyManager(keys.NewOrgKeyManager(holder))
+}
+
+func storeActiveBootstrapCert(t *testing.T, certStore *mockCertStore, orgID, serial string) {
+	t.Helper()
+	if err := certStore.StoreCertificate(context.Background(), &pkistore.CertRecord{
+		SerialNumber: serial,
+		CertType:     "member",
+		OrgID:        orgID,
+		Status:       "active",
+		ExpiresAt:    time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func jwtID(t *testing.T, token string) string {
+	t.Helper()
+	claims := jwt.MapClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(token, claims); err != nil {
+		t.Fatal(err)
+	}
+	jti, _ := claims["jti"].(string)
+	if jti == "" {
+		t.Fatal("token has no jti")
+	}
+	return jti
 }
 
 func TestIssueBootstrapSession_AdminRole(t *testing.T) {

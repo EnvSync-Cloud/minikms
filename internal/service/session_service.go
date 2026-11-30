@@ -622,7 +622,124 @@ func (s *SessionService) RecoverBootstrapSession(ctx context.Context, orgID stri
 	if err != nil {
 		return "", "", false, err
 	}
-	return token, serial, true, nil
+	current, err := s.bootstrapTokenCurrent(ctx, token)
+	if err != nil {
+		return "", "", false, err
+	}
+	if current {
+		return token, serial, true, nil
+	}
+	return s.replaceBootstrapSession(ctx, orgID, serial, token)
+}
+
+// replaceBootstrapSession mints a new service session onto the existing grant.
+// The certificate serial stays the one stored with the grant.
+func (s *SessionService) replaceBootstrapSession(ctx context.Context, orgID, serial, previous string) (string, string, bool, error) {
+	if serial == "" {
+		return "", "", false, NewDomainError(ErrorFailedPrecondition, "bootstrap certificate is missing", nil)
+	}
+	cert, err := s.certStore.GetCertificateBySerial(ctx, serial)
+	if err != nil {
+		return "", "", false, internalError("failed to read bootstrap certificate", err)
+	}
+	if cert == nil || cert.Status != "active" {
+		return "", "", false, NewDomainError(ErrorFailedPrecondition, "bootstrap certificate is not active", nil)
+	}
+	replacer, ok := s.registry.(interface {
+		ReplaceBootstrapSession(context.Context, string, string, *auth.TokenEntry, []byte) error
+	})
+	if !ok {
+		return "", "", false, internalError("bootstrap grant store is not configured", nil)
+	}
+	memberID, oldJTI := bootstrapSubject(previous, orgID)
+	scopes := s.resolveScopes(nil, "admin")
+	policy, err := s.policyStore.GetOrgSecurityPolicy(ctx, orgID)
+	if err != nil {
+		return "", "", false, internalError("failed to get org security policy", err)
+	}
+	ttl := time.Duration(policy.SessionDurationSec) * time.Second
+	if ttl == 0 {
+		ttl = s.defaultTTL
+	}
+	now := time.Now()
+	expiresAt := now.Add(ttl)
+	jti := uuid.New().String()
+	claims := SessionClaims{
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        jti,
+			Subject:   memberID,
+			Issuer:    s.issuer,
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(expiresAt),
+		},
+		OrgID:      orgID,
+		Role:       "admin",
+		CertSerial: serial,
+		Scopes:     scopes,
+		Kind:       authn.KindService,
+	}
+	signed, err := jwt.NewWithClaims(jwt.SigningMethodES256, claims).SignedString(s.signingKey)
+	if err != nil {
+		return "", "", false, internalError("failed to sign session token", err)
+	}
+	sealed, err := s.sealBootstrapSession(orgID, signed)
+	if err != nil {
+		return "", "", false, err
+	}
+	entry := &auth.TokenEntry{
+		JTI:         jti,
+		SubjectHash: auth.HashSubject(memberID),
+		JWTHash:     auth.HashJWT(signed),
+		IssuedAt:    now,
+		ExpiresAt:   expiresAt,
+		CertSerial:  serial,
+		Scopes:      scopes,
+	}
+	if err := replacer.ReplaceBootstrapSession(ctx, orgID, oldJTI, entry, sealed); err != nil {
+		return "", "", false, internalError("failed to replace bootstrap session", err)
+	}
+	_ = s.auditLogger.Log(ctx, orgID, "session_created", memberID,
+		fmt.Sprintf("Bootstrap session replaced (jti: %s, cert: %s)", jti, serial), "")
+	return signed, serial, true, nil
+}
+
+func (s *SessionService) bootstrapTokenCurrent(ctx context.Context, token string) (bool, error) {
+	claims := jwt.MapClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(token, claims); err != nil {
+		return false, nil
+	}
+	jti, _ := claims["jti"].(string)
+	if jti == "" {
+		return false, nil
+	}
+	exp, err := claims.GetExpirationTime()
+	if err != nil || exp == nil || !time.Now().Before(exp.Time) {
+		return false, nil
+	}
+	entry, err := s.registry.GetToken(ctx, jti)
+	if err != nil {
+		return false, internalError("failed to read bootstrap session", err)
+	}
+	if entry == nil || entry.Revoked || !time.Now().Before(entry.ExpiresAt) {
+		return false, nil
+	}
+	if auth.HashJWT(token) != entry.JWTHash {
+		return false, nil
+	}
+	return true, nil
+}
+
+func bootstrapSubject(token, orgID string) (memberID, jti string) {
+	memberID = "bootstrap-admin-" + orgID
+	claims := jwt.MapClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(token, claims); err != nil {
+		return memberID, ""
+	}
+	if sub, _ := claims["sub"].(string); sub != "" {
+		memberID = sub
+	}
+	jti, _ = claims["jti"].(string)
+	return memberID, jti
 }
 
 func (s *SessionService) IssueBootstrapSession(ctx context.Context, memberID, orgID, role, certSerial string) (string, error) {
