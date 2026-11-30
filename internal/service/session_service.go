@@ -9,6 +9,7 @@ import (
 	"crypto/subtle"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"time"
 
@@ -602,6 +603,10 @@ func (s *SessionService) ClaimBootstrapSession(ctx context.Context, memberID, or
 
 // RecoverBootstrapSession returns the session already committed for this org.
 func (s *SessionService) RecoverBootstrapSession(ctx context.Context, orgID string) (string, string, bool, error) {
+	return s.recoverBootstrapSession(ctx, orgID, false)
+}
+
+func (s *SessionService) recoverBootstrapSession(ctx context.Context, orgID string, retried bool) (string, string, bool, error) {
 	if orgID == "" {
 		return "", "", false, invalidArgument("org_id is required")
 	}
@@ -629,12 +634,16 @@ func (s *SessionService) RecoverBootstrapSession(ctx context.Context, orgID stri
 	if current {
 		return token, serial, true, nil
 	}
-	return s.replaceBootstrapSession(ctx, orgID, serial, token)
+	replaced, serial, found, err := s.replaceBootstrapSession(ctx, orgID, serial, token, sealed)
+	if errors.Is(err, store.ErrBootstrapGrantChanged) && !retried {
+		return s.recoverBootstrapSession(ctx, orgID, true)
+	}
+	return replaced, serial, found, err
 }
 
 // replaceBootstrapSession mints a new service session onto the existing grant.
 // The certificate serial stays the one stored with the grant.
-func (s *SessionService) replaceBootstrapSession(ctx context.Context, orgID, serial, previous string) (string, string, bool, error) {
+func (s *SessionService) replaceBootstrapSession(ctx context.Context, orgID, serial, previous string, previousSealed []byte) (string, string, bool, error) {
 	if serial == "" {
 		return "", "", false, NewDomainError(ErrorFailedPrecondition, "bootstrap certificate is missing", nil)
 	}
@@ -642,11 +651,11 @@ func (s *SessionService) replaceBootstrapSession(ctx context.Context, orgID, ser
 	if err != nil {
 		return "", "", false, internalError("failed to read bootstrap certificate", err)
 	}
-	if cert == nil || cert.Status != "active" {
+	if cert == nil || cert.Status != "active" || !cert.ExpiresAt.After(time.Now()) {
 		return "", "", false, NewDomainError(ErrorFailedPrecondition, "bootstrap certificate is not active", nil)
 	}
 	replacer, ok := s.registry.(interface {
-		ReplaceBootstrapSession(context.Context, string, string, *auth.TokenEntry, []byte) error
+		ReplaceBootstrapSession(context.Context, string, string, []byte, *auth.TokenEntry, []byte) error
 	})
 	if !ok {
 		return "", "", false, internalError("bootstrap grant store is not configured", nil)
@@ -695,7 +704,10 @@ func (s *SessionService) replaceBootstrapSession(ctx context.Context, orgID, ser
 		CertSerial:  serial,
 		Scopes:      scopes,
 	}
-	if err := replacer.ReplaceBootstrapSession(ctx, orgID, oldJTI, entry, sealed); err != nil {
+	if err := replacer.ReplaceBootstrapSession(ctx, orgID, oldJTI, previousSealed, entry, sealed); err != nil {
+		if errors.Is(err, store.ErrBootstrapGrantChanged) {
+			return "", "", false, err
+		}
 		return "", "", false, internalError("failed to replace bootstrap session", err)
 	}
 	_ = s.auditLogger.Log(ctx, orgID, "session_created", memberID,
