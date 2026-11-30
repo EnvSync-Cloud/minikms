@@ -234,6 +234,46 @@ func (s *PostgresStore) RecoverBootstrapSession(ctx context.Context, orgID strin
 	return token, memberSerial, true, nil
 }
 
+// ErrBootstrapGrantChanged means another replacement committed the grant first.
+var ErrBootstrapGrantChanged = errors.New("bootstrap grant changed")
+
+// ReplaceBootstrapSession revokes the previous jti and stores a new sealed session
+// on the existing grant. The update matches the sealed token that was read, so a
+// concurrent replacement cannot leave a second live token behind.
+func (s *PostgresStore) ReplaceBootstrapSession(ctx context.Context, orgID, oldJTI string, previousSealed []byte, entry *auth.TokenEntry, sealedToken []byte) error {
+	if orgID == "" || entry == nil || entry.JTI == "" || len(previousSealed) == 0 || len(sealedToken) == 0 {
+		return fmt.Errorf("bootstrap session replacement is incomplete")
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx,
+		`UPDATE org_bootstrap_grants SET session_token = $2, member_serial = $3
+		 WHERE org_id = $1 AND session_token = $4`,
+		orgID, sealedToken, entry.CertSerial, previousSealed)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrBootstrapGrantChanged
+	}
+	if oldJTI != "" {
+		if _, err := tx.Exec(ctx, `UPDATE token_registry SET revoked = true WHERE jti = $1`, oldJTI); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO token_registry (jti, subject_hash, jwt_hash, issued_at, expires_at, revoked, cert_serial, scopes)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		entry.JTI, entry.SubjectHash, entry.JWTHash, entry.IssuedAt, entry.ExpiresAt, entry.Revoked, entry.CertSerial, entry.Scopes); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 func (s *PostgresStore) BootstrapGrantUsed(ctx context.Context, orgID string) (bool, error) {
 	var used bool
 	err := s.pool.QueryRow(ctx,
