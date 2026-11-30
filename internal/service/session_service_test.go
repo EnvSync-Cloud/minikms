@@ -354,6 +354,40 @@ func TestRecoverBootstrapSessionReplacesExpiredToken(t *testing.T) {
 	}
 }
 
+func TestRecoverBootstrapSessionCapsLifetimeAtCertificate(t *testing.T) {
+	svc, registry, certStore, _ := setupTestSessionService(t)
+	attachBootstrapKey(t, svc)
+	storeActiveBootstrapCert(t, certStore, "org-1", "abc123")
+	certExpiry := time.Now().Add(2 * time.Minute).UTC().Truncate(time.Second)
+	certStore.mu.Lock()
+	certStore.certs["abc123"].ExpiresAt = certExpiry
+	certStore.mu.Unlock()
+	token, claimed, err := svc.ClaimBootstrapSession(context.Background(), "member-1", "org-1", "admin", "abc123")
+	if err != nil || !claimed {
+		t.Fatalf("claim claimed=%v err=%v", claimed, err)
+	}
+	oldJTI := jwtID(t, token)
+	registry.mu.Lock()
+	registry.tokens[oldJTI].ExpiresAt = time.Now().Add(-time.Minute)
+	registry.mu.Unlock()
+
+	recovered, _, found, err := svc.RecoverBootstrapSession(context.Background(), "org-1")
+	if err != nil || !found {
+		t.Fatalf("recover found=%v err=%v", found, err)
+	}
+	claims := jwt.MapClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(recovered, claims); err != nil {
+		t.Fatal(err)
+	}
+	exp, err := claims.GetExpirationTime()
+	if err != nil || exp == nil {
+		t.Fatal(err)
+	}
+	if exp.Time.After(certExpiry) {
+		t.Fatalf("session exp %s is after certificate exp %s", exp.Time, certExpiry)
+	}
+}
+
 func TestRecoverBootstrapSessionDoesNotReplaceExpiredCert(t *testing.T) {
 	svc, registry, certStore, _ := setupTestSessionService(t)
 	attachBootstrapKey(t, svc)

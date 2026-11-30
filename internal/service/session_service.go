@@ -672,6 +672,9 @@ func (s *SessionService) replaceBootstrapSession(ctx context.Context, orgID, ser
 	}
 	now := time.Now()
 	expiresAt := now.Add(ttl)
+	if cert.ExpiresAt.Before(expiresAt) {
+		expiresAt = cert.ExpiresAt
+	}
 	jti := uuid.New().String()
 	claims := SessionClaims{
 		RegisteredClaims: jwt.RegisteredClaims{
@@ -732,7 +735,8 @@ func (s *SessionService) bootstrapTokenCurrent(ctx context.Context, token string
 	if err != nil {
 		return false, internalError("failed to read bootstrap session", err)
 	}
-	if entry == nil || entry.Revoked || !time.Now().Before(entry.ExpiresAt) {
+	now := time.Now()
+	if entry == nil || entry.Revoked || !now.Before(exp.Time) || !now.Before(entry.ExpiresAt) {
 		return false, nil
 	}
 	if auth.HashJWT(token) != entry.JWTHash {
