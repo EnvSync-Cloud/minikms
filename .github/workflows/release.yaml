@@ -72,6 +72,7 @@ jobs:
             org.opencontainers.image.description=A lightweight, tenant-aware Key Management Service built in Go
 
       - name: Build and push
+        id: push
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -85,6 +86,38 @@ jobs:
             manifest:org.opencontainers.image.description=A lightweight, tenant-aware Key Management Service built in Go
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Log in to the private registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.WHARF_REGISTRY }}
+          username: ${{ secrets.WHARF_USERNAME }}
+          password: ${{ secrets.WHARF_PASSWORD }}
+
+      - name: Copy the image to the private registry
+        env:
+          REGISTRY: ${{ secrets.WHARF_REGISTRY }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TAGS: ${{ steps.rel.outputs.tags }}
+        run: |
+          set -eu
+          found=0
+          while IFS= read -r tag; do
+            case "$tag" in
+              ghcr.io/*:*)
+                ref="${tag#ghcr.io/}"
+                repo="${tag%%:*}"
+                docker buildx imagetools create -t "$REGISTRY/$ref" "$repo@$DIGEST"
+                found=1
+                ;;
+            esac
+          done <<EOF
+          $TAGS
+          EOF
+          if [ "$found" -eq 0 ]; then
+            echo "no GHCR tags to copy" >&2
+            exit 1
+          fi
 
       - name: Create GitHub release
         env:
