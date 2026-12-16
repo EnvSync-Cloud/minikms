@@ -60,6 +60,21 @@ func readWorkflow(t *testing.T, name string) string {
 	return string(body)
 }
 
+func TestReleaseCopiesImageToPrivateRegistry(t *testing.T) {
+	t.Parallel()
+
+	text := readWorkflow(t, "release.yaml")
+	if !strings.Contains(text, "secrets.WHARF_REGISTRY") || !strings.Contains(text, "secrets.WHARF_USERNAME") || !strings.Contains(text, "secrets.WHARF_PASSWORD") {
+		t.Fatal("release must log in to the private registry with WHARF_REGISTRY, WHARF_USERNAME, and WHARF_PASSWORD")
+	}
+	if !strings.Contains(text, "docker buildx imagetools create") {
+		t.Fatal("release must copy the pushed manifest instead of building it again")
+	}
+	if !strings.Contains(text, "id: push") {
+		t.Fatal("the image build must expose its digest")
+	}
+}
+
 func TestReleaseBumpWorkflowFile(t *testing.T) {
 	t.Parallel()
 
