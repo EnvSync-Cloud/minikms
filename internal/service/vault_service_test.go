@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
@@ -210,6 +211,31 @@ func (m *mockVaultStore) ListVaultEntries(_ context.Context, orgID, scopeID, ent
 	return result, nil
 }
 
+func (m *mockVaultStore) ListLatestVaultEntries(context.Context) ([]*store.VaultEntry, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	latest := map[string]*store.VaultEntry{}
+	for _, e := range m.entries {
+		if e.Destroyed || e.DeletedAt != nil {
+			continue
+		}
+		env := ""
+		if e.EnvTypeID != nil {
+			env = *e.EnvTypeID
+		}
+		k := fmt.Sprintf("%s:%s:%s:%s:%s", e.OrgID, e.ScopeID, e.EntryType, e.Key, env)
+		if cur, ok := latest[k]; !ok || e.Version > cur.Version {
+			cp := *e
+			latest[k] = &cp
+		}
+	}
+	out := make([]*store.VaultEntry, 0, len(latest))
+	for _, e := range latest {
+		out = append(out, e)
+	}
+	return out, nil
+}
+
 func (m *mockVaultStore) GetVaultEntryHistory(_ context.Context, orgID, scopeID, entryType, key string, envTypeID *string) ([]*store.VaultEntry, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -240,6 +266,34 @@ type vaultTestCtx struct {
 	memberKey    *ecdsa.PrivateKey
 	memberSerial string
 	orgKeyMgr    *keys.OrgKeyManager
+	wrapKeys     *keys.OrgWrapKeyManager
+}
+
+type memWrapStore struct {
+	mu   sync.Mutex
+	rows map[string]*keys.OrgWrapKeyRecord
+}
+
+func (s *memWrapStore) GetOrgWrapKey(_ context.Context, orgID string) (*keys.OrgWrapKeyRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.rows[orgID]
+	if !ok {
+		return nil, nil
+	}
+	cp := *rec
+	return &cp, nil
+}
+
+func (s *memWrapStore) InsertOrgWrapKey(_ context.Context, rec *keys.OrgWrapKeyRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.rows[rec.OrgID]; ok {
+		return errors.New("duplicate wrap key")
+	}
+	cp := *rec
+	s.rows[rec.OrgID] = &cp
+	return nil
 }
 
 func setupVaultTest(t *testing.T) *vaultTestCtx {
@@ -343,6 +397,8 @@ func setupVaultTest(t *testing.T) *vaultTestCtx {
 	// Create vault service
 	vaultSvc := NewVaultService(dekMgr, orgCAWrapMgr, vaultStore, auditLogger, sessionSvc)
 	vaultSvc.SetOrgKeyManager(orgKeyMgr)
+	wrapKeys := keys.NewOrgWrapKeyManager(&memWrapStore{rows: map[string]*keys.OrgWrapKeyRecord{}}, orgKeyMgr)
+	vaultSvc.SetWrapKeyManager(wrapKeys)
 
 	return &vaultTestCtx{
 		vaultSvc:     vaultSvc,
@@ -355,6 +411,7 @@ func setupVaultTest(t *testing.T) *vaultTestCtx {
 		memberKey:    memberKey,
 		memberSerial: memberSerial,
 		orgKeyMgr:    orgKeyMgr,
+		wrapKeys:     wrapKeys,
 	}
 }
 
@@ -1155,4 +1212,144 @@ func containsKeyMaterial(text string, material []byte) bool {
 		return false
 	}
 	return strings.Contains(text, string(material)) || strings.Contains(text, hex.EncodeToString(material))
+}
+
+func layer2Of(t *testing.T, tc *vaultTestCtx, orgID, scopeID, entryType, key string) []byte {
+	t.Helper()
+	entry, err := tc.vaultStore.GetLatestVaultEntry(context.Background(), orgID, scopeID, entryType, key, nil)
+	if err != nil || entry == nil {
+		t.Fatalf("latest entry: %v", err)
+	}
+	dek, err := tc.dekManager.GetDEKByVersion(context.Background(), orgID, scopeID, entry.KeyVersionID)
+	if err != nil {
+		t.Fatalf("dek: %v", err)
+	}
+	t.Cleanup(func() { crypto.ZeroizeBytes(dek) })
+	inner, err := decryptVaultKMS(dek, entry)
+	if err != nil {
+		t.Fatalf("layer 3: %v", err)
+	}
+	return inner
+}
+
+func TestVaultWrite_DefaultOffECIESByteCompatible(t *testing.T) {
+	tc := setupVaultTest(t)
+	token := createVaultSessionToken(t, tc, []string{"vault:read", "vault:write"})
+	if _, err := tc.vaultSvc.Write(context.Background(), token, &VaultWriteRequest{
+		OrgID: "org-001", ScopeID: "scope-1", EntryType: "env", Key: "CLASSICAL",
+		Value: []byte("plain-l1"), CreatedBy: "member-001",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	inner := layer2Of(t, tc, "org-001", "scope-1", "env", "CLASSICAL")
+	if crypto.IsMKHW(inner) {
+		t.Fatal("default-off write produced MKHW")
+	}
+	if inner[0] != 0x04 {
+		t.Fatalf("leading byte = 0x%02x, want 0x04", inner[0])
+	}
+}
+
+func TestVaultHybridWriteAndReadWithModeOff(t *testing.T) {
+	tc := setupVaultTest(t)
+	tc.vaultSvc.SetHybridWrites(true)
+	token := createVaultSessionToken(t, tc, []string{"vault:read", "vault:write"})
+	if _, err := tc.vaultSvc.Write(context.Background(), token, &VaultWriteRequest{
+		OrgID: "org-001", ScopeID: "scope-1", EntryType: "env", Key: "HYBRID",
+		Value: []byte("hybrid-l1"), CreatedBy: "member-001",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	inner := layer2Of(t, tc, "org-001", "scope-1", "env", "HYBRID")
+	if !crypto.IsMKHW(inner) {
+		t.Fatal("hybrid write did not produce MKHW")
+	}
+
+	tc.vaultSvc.SetHybridWrites(false)
+	resp, err := tc.vaultSvc.Read(context.Background(), token, &VaultReadRequest{
+		OrgID: "org-001", ScopeID: "scope-1", EntryType: "env", Key: "HYBRID",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(resp.EncryptedValue, []byte("hybrid-l1")) {
+		t.Fatalf("read = %q", resp.EncryptedValue)
+	}
+}
+
+func TestVaultRead_LegacyECIESWhenHybridOn(t *testing.T) {
+	tc := setupVaultTest(t)
+	token := createVaultSessionToken(t, tc, []string{"vault:read", "vault:write"})
+	if _, err := tc.vaultSvc.Write(context.Background(), token, &VaultWriteRequest{
+		OrgID: "org-001", ScopeID: "scope-1", EntryType: "env", Key: "OLD",
+		Value: []byte("old-l1"), CreatedBy: "member-001",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tc.vaultSvc.SetHybridWrites(true)
+	resp, err := tc.vaultSvc.Read(context.Background(), token, &VaultReadRequest{
+		OrgID: "org-001", ScopeID: "scope-1", EntryType: "env", Key: "OLD",
+		ClientSideDecrypt: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if crypto.IsMKHW(resp.EncryptedValue) || len(resp.EncryptedValue) == 0 || resp.EncryptedValue[0] != 0x04 {
+		t.Fatal("legacy ECIES layer 2 was not returned")
+	}
+}
+
+func TestVaultRead_MalformedMKHW(t *testing.T) {
+	tc := setupVaultTest(t)
+	ctx := context.Background()
+	token := createVaultSessionToken(t, tc, []string{"vault:read", "vault:write"})
+	if _, err := tc.vaultSvc.Write(ctx, token, &VaultWriteRequest{
+		OrgID: "org-001", ScopeID: "scope-1", EntryType: "env", Key: "SEED",
+		Value: []byte("seed"), CreatedBy: "member-001",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dek, keyVersionID, err := tc.dekManager.GetOrCreateDEK(ctx, "org-001", "scope-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer crypto.ZeroizeBytes(dek)
+	bad := []byte("MKHW\x01\x00\x50\x00\x00\x00\x04enc!")
+	kms, err := crypto.Encrypt(dek, bad, []byte("env:org-001:scope-1:BAD"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tc.vaultStore.WriteVaultEntry(ctx, &store.VaultEntry{
+		OrgID: "org-001", ScopeID: "scope-1", EntryType: "env", Key: "BAD",
+		EncryptedValue: kms, KeyVersionID: keyVersionID, Version: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = tc.vaultSvc.Read(ctx, token, &VaultReadRequest{
+		OrgID: "org-001", ScopeID: "scope-1", EntryType: "env", Key: "BAD",
+	})
+	var de *DomainError
+	if !errors.As(err, &de) || de.Kind != ErrorInvalidArgument {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestVaultRead_ClientSideDecryptHybridRejected(t *testing.T) {
+	tc := setupVaultTest(t)
+	tc.vaultSvc.SetHybridWrites(true)
+	token := createVaultSessionToken(t, tc, []string{"vault:read", "vault:write"})
+	if _, err := tc.vaultSvc.Write(context.Background(), token, &VaultWriteRequest{
+		OrgID: "org-001", ScopeID: "scope-1", EntryType: "env", Key: "HYB",
+		Value: []byte("x"), CreatedBy: "member-001",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := tc.vaultSvc.Read(context.Background(), token, &VaultReadRequest{
+		OrgID: "org-001", ScopeID: "scope-1", EntryType: "env", Key: "HYB",
+		ClientSideDecrypt: true,
+	})
+	var de *DomainError
+	if !errors.As(err, &de) || de.Kind != ErrorFailedPrecondition {
+		t.Fatalf("err = %v", err)
+	}
 }

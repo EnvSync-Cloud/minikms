@@ -29,10 +29,23 @@ WHERE id = $2`
 
 	readKeyVersionSQL  = `SELECT encrypted_key FROM key_versions WHERE id = $1`
 	readCertificateSQL = `SELECT encrypted_private_key FROM certificates WHERE id = $1`
+
+	updateOrgWrapKeySQL = `UPDATE org_wrap_keys
+SET encrypted_private_key = $1
+WHERE org_id = $2`
+
+	readOrgWrapKeySQL = `SELECT encrypted_private_key FROM org_wrap_keys WHERE org_id = $1`
+
+	updateBootstrapGrantSQL = `UPDATE org_bootstrap_grants
+SET session_token = $1
+WHERE org_id = $2`
+
+	readBootstrapGrantSQL = `SELECT session_token FROM org_bootstrap_grants WHERE org_id = $1`
 )
 
 // PostgresStore implements Store with pgx against the miniKMS schema.
 // Escrow share rows, vault_entries, and org_ca_wraps are not updated.
+// org_wrap_keys and org_bootstrap_grants are rewrapped.
 type PostgresStore struct {
 	pool *pgxpool.Pool
 }
@@ -214,6 +227,88 @@ func (t *postgresTx) ReadCertificate(ctx context.Context, id string) ([]byte, er
 	return cloneBytes(ciphertext), nil
 }
 
+func (t *postgresTx) ListOrgWrapKeys(ctx context.Context) ([]OrgWrapKeyRow, error) {
+	rows, err := t.tx.Query(ctx, orgWrapKeyListSQL(t.forUpdate))
+	if err != nil {
+		return nil, fmt.Errorf("list org wrap keys: %w", err)
+	}
+	defer rows.Close()
+	var out []OrgWrapKeyRow
+	for rows.Next() {
+		var row OrgWrapKeyRow
+		var suite int16
+		if err := rows.Scan(&row.OrgID, &suite, &row.EncryptedPrivateKey); err != nil {
+			return nil, fmt.Errorf("scan org wrap key: %w", err)
+		}
+		row.Suite = uint16(suite)
+		row.EncryptedPrivateKey = cloneBytes(row.EncryptedPrivateKey)
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list org wrap keys: %w", err)
+	}
+	return out, nil
+}
+
+func (t *postgresTx) UpdateOrgWrapKey(ctx context.Context, orgID string, encryptedPrivateKey []byte) error {
+	tag, err := t.tx.Exec(ctx, updateOrgWrapKeySQL, encryptedPrivateKey, orgID)
+	if err != nil {
+		return fmt.Errorf("update org wrap key: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("update org wrap key matched %d rows", tag.RowsAffected())
+	}
+	return nil
+}
+
+func (t *postgresTx) ReadOrgWrapKey(ctx context.Context, orgID string) ([]byte, error) {
+	var ciphertext []byte
+	if err := t.tx.QueryRow(ctx, readOrgWrapKeySQL, orgID).Scan(&ciphertext); err != nil {
+		return nil, fmt.Errorf("reread org wrap key: %w", err)
+	}
+	return cloneBytes(ciphertext), nil
+}
+
+func (t *postgresTx) ListBootstrapGrants(ctx context.Context) ([]BootstrapGrantRow, error) {
+	rows, err := t.tx.Query(ctx, bootstrapGrantListSQL(t.forUpdate))
+	if err != nil {
+		return nil, fmt.Errorf("list bootstrap grants: %w", err)
+	}
+	defer rows.Close()
+	var out []BootstrapGrantRow
+	for rows.Next() {
+		var row BootstrapGrantRow
+		if err := rows.Scan(&row.OrgID, &row.SessionToken); err != nil {
+			return nil, fmt.Errorf("scan bootstrap grant: %w", err)
+		}
+		row.SessionToken = cloneBytes(row.SessionToken)
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list bootstrap grants: %w", err)
+	}
+	return out, nil
+}
+
+func (t *postgresTx) UpdateBootstrapGrant(ctx context.Context, orgID string, sessionToken []byte) error {
+	tag, err := t.tx.Exec(ctx, updateBootstrapGrantSQL, sessionToken, orgID)
+	if err != nil {
+		return fmt.Errorf("update bootstrap grant: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("update bootstrap grant matched %d rows", tag.RowsAffected())
+	}
+	return nil
+}
+
+func (t *postgresTx) ReadBootstrapGrant(ctx context.Context, orgID string) ([]byte, error) {
+	var ciphertext []byte
+	if err := t.tx.QueryRow(ctx, readBootstrapGrantSQL, orgID).Scan(&ciphertext); err != nil {
+		return nil, fmt.Errorf("reread bootstrap grant: %w", err)
+	}
+	return cloneBytes(ciphertext), nil
+}
+
 func (t *postgresTx) Commit(ctx context.Context) error {
 	return t.tx.Commit(ctx)
 }
@@ -253,6 +348,27 @@ ORDER BY id`, strings.Join(placeholders, ", "))
 		query += "\nFOR UPDATE"
 	}
 	return query, nil
+}
+
+func orgWrapKeyListSQL(forUpdate bool) string {
+	query := `SELECT org_id, suite, encrypted_private_key
+FROM org_wrap_keys
+ORDER BY org_id`
+	if forUpdate {
+		query += "\nFOR UPDATE"
+	}
+	return query
+}
+
+func bootstrapGrantListSQL(forUpdate bool) string {
+	query := `SELECT org_id, session_token
+FROM org_bootstrap_grants
+WHERE session_token IS NOT NULL AND octet_length(session_token) > 0
+ORDER BY org_id`
+	if forUpdate {
+		query += "\nFOR UPDATE"
+	}
+	return query
 }
 
 func cloneBytes(b []byte) []byte {

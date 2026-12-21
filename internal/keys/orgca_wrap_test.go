@@ -414,3 +414,52 @@ func TestParseMemberCertPublicKey_InvalidCert(t *testing.T) {
 		t.Fatal("expected error for invalid cert")
 	}
 }
+
+func TestOrgCAWrap_HybridAndLegacy(t *testing.T) {
+	ctx := context.Background()
+	store := newTestOrgCAWrapStore()
+	mgr := NewOrgCAWrapManager(store)
+	mgr.SetHybridKEM(true)
+
+	orgCAKey := generateTestKey(t, elliptic.P384())
+	legacyMember := generateTestKey(t, elliptic.P256())
+	hybridMember := generateTestKey(t, elliptic.P256())
+
+	legacyMgr := NewOrgCAWrapManager(store)
+	if err := legacyMgr.WrapOrgCAForMember(ctx, "org-h", "legacy", "s-legacy", &legacyMember.PublicKey, orgCAKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.WrapOrgCAForMember(ctx, "org-h", "hybrid", "s-hybrid", &hybridMember.PublicKey, orgCAKey); err != nil {
+		t.Fatal(err)
+	}
+
+	hybridRow, err := store.GetOrgCAWrap(ctx, "org-h", "hybrid")
+	if err != nil || hybridRow == nil {
+		t.Fatal(err)
+	}
+	if !crypto.IsMemberHybridWrap(hybridRow.WrappedKey) {
+		t.Fatal("hybrid wrap did not use MKHM")
+	}
+	legacyRow, err := store.GetOrgCAWrap(ctx, "org-h", "legacy")
+	if err != nil || legacyRow == nil {
+		t.Fatal(err)
+	}
+	if crypto.IsMemberHybridWrap(legacyRow.WrappedKey) {
+		t.Fatal("legacy wrap used MKHM")
+	}
+
+	got, err := mgr.UnwrapOrgCA(ctx, "org-h", "hybrid", hybridMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.D.Cmp(orgCAKey.D) != 0 {
+		t.Fatal("hybrid unwrap mismatch")
+	}
+	got, err = mgr.UnwrapOrgCA(ctx, "org-h", "legacy", legacyMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.D.Cmp(orgCAKey.D) != 0 {
+		t.Fatal("legacy unwrap under hybrid manager mismatch")
+	}
+}

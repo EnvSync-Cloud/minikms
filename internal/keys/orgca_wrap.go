@@ -39,12 +39,21 @@ type OrgCAWrapStore interface {
 
 // OrgCAWrapManager manages per-member wrapping of Org CA private keys.
 type OrgCAWrapManager struct {
-	store OrgCAWrapStore
+	store   OrgCAWrapStore
+	hybrid  bool
 }
 
 // NewOrgCAWrapManager creates a new OrgCAWrapManager.
 func NewOrgCAWrapManager(store OrgCAWrapStore) *OrgCAWrapManager {
 	return &OrgCAWrapManager{store: store}
+}
+
+// SetHybridKEM enables X-Wing member wraps for new rows. Unwrap still
+// opens both MKHM and legacy ECDH wraps.
+func (m *OrgCAWrapManager) SetHybridKEM(on bool) {
+	if m != nil {
+		m.hybrid = on
+	}
 }
 
 // WrapOrgCAForMember wraps the Org CA private key for a specific member.
@@ -61,8 +70,13 @@ func (m *OrgCAWrapManager) WrapOrgCAForMember(
 	orgCAPrivBytes := crypto.MarshalECPrivateKey(orgCAPrivKey)
 	defer crypto.ZeroizeBytes(orgCAPrivBytes)
 
-	// Wrap for member
-	ephPub, wrappedKey, err := crypto.WrapKeyForMember(memberPub, orgCAPrivBytes)
+	var ephPub, wrappedKey []byte
+	var err error
+	if m.hybrid {
+		ephPub, wrappedKey, err = crypto.WrapKeyForMemberHybrid(memberPub, orgID, orgCAPrivBytes)
+	} else {
+		ephPub, wrappedKey, err = crypto.WrapKeyForMember(memberPub, orgCAPrivBytes)
+	}
 	if err != nil {
 		return fmt.Errorf("failed to wrap Org CA key for member %s: %w", memberID, err)
 	}
@@ -104,8 +118,12 @@ func (m *OrgCAWrapManager) UnwrapOrgCA(
 		return nil, fmt.Errorf("%w for member %s", ErrOrgCAWrapRevoked, memberID)
 	}
 
-	// Unwrap
-	orgCAPrivBytes, err := crypto.UnwrapKeyForMember(memberPrivKey, wrap.EphemeralPub, wrap.WrappedKey)
+	var orgCAPrivBytes []byte
+	if crypto.IsMemberHybridWrap(wrap.WrappedKey) {
+		orgCAPrivBytes, err = crypto.UnwrapKeyForMemberHybrid(memberPrivKey, orgID, wrap.EphemeralPub, wrap.WrappedKey)
+	} else {
+		orgCAPrivBytes, err = crypto.UnwrapKeyForMember(memberPrivKey, wrap.EphemeralPub, wrap.WrappedKey)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to unwrap Org CA key: %w", err)
 	}

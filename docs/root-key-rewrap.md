@@ -17,6 +17,10 @@ The command reads and updates:
   intermediate CAs, pending organization CA CSRs, and environment CAs are
   stored with this cert type. The associated data is
   `org-ca-key:<org_id>:<serial_number>`.
+- `org_wrap_keys.encrypted_private_key` for every organization wrap key.
+  The associated data is `wrap-key:<org_id>:<suite hex>`.
+- `org_bootstrap_grants.session_token` for every sealed bootstrap session.
+  The associated data is `bootstrap-session:<org_id>`.
 
 Certificate rows whose `cert_type` is not on that allowlist are not read or
 updated. A null `encrypted_private_key` is not in scope. `vault_entries` and
@@ -64,6 +68,8 @@ mode=dry-run orgs=2
 total scanned=7
 key_versions scanned=4 rewrapped=4 failed=0
 certificates cert_type=org_intermediate_ca scanned=3 rewrapped=3 failed=0
+org_wrap_keys scanned=0 rewrapped=0 failed=0
+org_bootstrap_grants scanned=0 rewrapped=0 failed=0
 ```
 
 A real run requires both flags. Stop miniKMS first. Take a database dump
@@ -84,9 +90,11 @@ unchanged. A failure to write the count report after commit does not roll
 back. If Commit itself returns an error, the outcome is unknown: the server
 may have committed before the acknowledgement was lost.
 
-Output is counts only: `total scanned` (the sum of `key_versions` scanned
-and `certificates` scanned); `key_versions` scanned, rewrapped, and failed;
-`certificates` scanned, rewrapped, and failed per cert type; `mode=dry-run`
+Output is counts only: `total scanned` (the sum of `key_versions`,
+`certificates`, `org_wrap_keys`, and `org_bootstrap_grants` scanned);
+`key_versions` scanned, rewrapped, and failed; `certificates` scanned,
+rewrapped, and failed per cert type; `org_wrap_keys` and
+`org_bootstrap_grants` scanned, rewrapped, and failed; `mode=dry-run`
 or `mode=commit`; and `orgs`. No key material is printed.
 
 After a committed run, start miniKMS with the new root key
@@ -108,7 +116,8 @@ the old and new keys. Delete the trial key file afterwards.
 
 A check is conclusive only if it exits 0, reports zero failures, and scanned
 at least one in-scope row (`key_versions` scanned plus `certificates` scanned
-is greater than 0). The report prints that sum as `total scanned`. Exit 0
+plus `org_wrap_keys` scanned plus `org_bootstrap_grants` scanned is greater
+than 0). The report prints that sum as `total scanned`. Exit 0
 with zero failures and `total scanned=0` proves nothing: both keys can
 dry-run cleanly when no in-scope rows exist.
 

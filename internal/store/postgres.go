@@ -1053,6 +1053,56 @@ func (s *PostgresStore) RevokeOrgCAWrap(ctx context.Context, orgID, memberID str
 	return err
 }
 
+func (s *PostgresStore) GetOrgWrapKey(ctx context.Context, orgID string) (*keys.OrgWrapKeyRecord, error) {
+	row := s.pool.QueryRow(ctx,
+		`SELECT org_id, suite, public_key, encrypted_private_key, created_at
+		 FROM org_wrap_keys WHERE org_id = $1`, orgID)
+	var rec keys.OrgWrapKeyRecord
+	var suite int16
+	err := row.Scan(&rec.OrgID, &suite, &rec.PublicKey, &rec.EncryptedPrivateKey, &rec.CreatedAt)
+	if err == pgx.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	rec.Suite = uint16(suite)
+	return &rec, nil
+}
+
+func (s *PostgresStore) InsertOrgWrapKey(ctx context.Context, rec *keys.OrgWrapKeyRecord) error {
+	_, err := s.pool.Exec(ctx,
+		`INSERT INTO org_wrap_keys (org_id, suite, public_key, encrypted_private_key, created_at)
+		 VALUES ($1, $2, $3, $4, $5)`,
+		rec.OrgID, int16(rec.Suite), rec.PublicKey, rec.EncryptedPrivateKey, rec.CreatedAt)
+	return err
+}
+
+func (s *PostgresStore) ListLatestVaultEntries(ctx context.Context) ([]*VaultEntry, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT DISTINCT ON (org_id, scope_id, entry_type, key, env_type_id)
+			id, org_id, scope_id, entry_type, key, env_type_id, encrypted_value,
+			key_version_id, version, created_at, deleted_at, destroyed, created_by
+		FROM vault_entries
+		WHERE destroyed = FALSE AND deleted_at IS NULL
+		ORDER BY org_id, scope_id, entry_type, key, env_type_id, version DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*VaultEntry
+	for rows.Next() {
+		var e VaultEntry
+		if err := rows.Scan(&e.ID, &e.OrgID, &e.ScopeID, &e.EntryType, &e.Key, &e.EnvTypeID,
+			&e.EncryptedValue, &e.KeyVersionID, &e.Version, &e.CreatedAt, &e.DeletedAt,
+			&e.Destroyed, &e.CreatedBy); err != nil {
+			return nil, err
+		}
+		out = append(out, &e)
+	}
+	return out, rows.Err()
+}
+
 // --- OrgSecurityPolicy interface implementation ---
 
 func (s *PostgresStore) GetOrgSecurityPolicy(ctx context.Context, orgID string) (*OrgSecurityPolicy, error) {

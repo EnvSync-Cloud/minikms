@@ -55,6 +55,10 @@ type Config struct {
 	EscrowSealKeyFile string `envconfig:"MINIKMS_ESCROW_SEAL_KEY_FILE"`
 	EscrowCustodians  string `envconfig:"MINIKMS_ESCROW_CUSTODIANS" default:"custodian-1,custodian-2,custodian-3,custodian-4,custodian-5"`
 
+	// HybridKEMMode controls vault layer-2 and member-wrap writers.
+	// off (default) keeps P-384 ECIES writes. on writes MKHW / X-Wing.
+	HybridKEMMode string `envconfig:"MINIKMS_HYBRID_KEM_MODE" default:"off"`
+
 	// Forwarded-proof check. off is the standalone default. monitor and enforce
 	// require the issuer, JWKS, audience, and allowed htu origins.
 	DPoPMode              string `envconfig:"MINIKMS_DPOP_MODE" default:"off"`
@@ -97,5 +101,20 @@ func (c Config) ValidateDPoP() error {
 		return nil
 	default:
 		return fmt.Errorf("MINIKMS_DPOP_MODE must be off, monitor, or enforce")
+	}
+}
+
+// HybridWritesEnabled reports whether new vault and member wraps use X-Wing.
+func (c Config) HybridWritesEnabled() bool {
+	return c.HybridKEMMode == "on"
+}
+
+// ValidateHybridKEM rejects an unknown MINIKMS_HYBRID_KEM_MODE value.
+func (c Config) ValidateHybridKEM() error {
+	switch c.HybridKEMMode {
+	case "", "off", "on":
+		return nil
+	default:
+		return fmt.Errorf("MINIKMS_HYBRID_KEM_MODE must be off or on")
 	}
 }

@@ -43,7 +43,7 @@ func TestDryRunZeroInScopeRowsReportsTotalScanned(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dry-run: %v", err)
 	}
-	want := fmt.Sprintf("mode=dry-run orgs=0\ntotal scanned=0\nkey_versions scanned=0 rewrapped=0 failed=0\ncertificates cert_type=%s scanned=0 rewrapped=0 failed=0\ncertificates cert_type=%s scanned=0 rewrapped=0 failed=0\n", rewrap.CertTypeOrgIntermediateCA, rewrap.CertTypeMember)
+	want := fmt.Sprintf("mode=dry-run orgs=0\ntotal scanned=0\nkey_versions scanned=0 rewrapped=0 failed=0\ncertificates cert_type=%s scanned=0 rewrapped=0 failed=0\ncertificates cert_type=%s scanned=0 rewrapped=0 failed=0\norg_wrap_keys scanned=0 rewrapped=0 failed=0\norg_bootstrap_grants scanned=0 rewrapped=0 failed=0\n", rewrap.CertTypeOrgIntermediateCA, rewrap.CertTypeMember)
 	if out != want {
 		t.Fatalf("report:\n%s", out)
 	}
@@ -234,6 +234,68 @@ func TestMemberKeyEnvelopeSelectedAndOrgCARewrapped(t *testing.T) {
 	if !strings.Contains(out, "certificates cert_type="+rewrap.CertTypeOrgIntermediateCA+" scanned=1 rewrapped=1 failed=0\n") {
 		t.Fatalf("report:\n%s", out)
 	}
+	if !strings.Contains(out, "org_wrap_keys scanned=0 rewrapped=0 failed=0\n") {
+		t.Fatalf("report:\n%s", out)
+	}
+	if !strings.Contains(out, "org_bootstrap_grants scanned=0 rewrapped=0 failed=0\n") {
+		t.Fatalf("report:\n%s", out)
+	}
+}
+
+func TestRewrapOrgWrapKeysAndBootstrapGrants(t *testing.T) {
+	f := newFixture(t)
+	wrapPlain := randomBytes(t, 32)
+	t.Cleanup(func() { crypto.ZeroizeBytes(wrapPlain) })
+	grantPlain := []byte("bootstrap-session-token")
+	wrapAAD := keys.OrgWrapKeyAAD("org-a", crypto.SuiteXWing)
+	grantAAD := keys.BootstrapSessionAAD("org-a")
+	wrapCT := mustSeal(t, f.oldKey, "org-a", wrapPlain, wrapAAD)
+	grantCT := mustSeal(t, f.oldKey, "org-a", grantPlain, grantAAD)
+	f.store.wrapKeys["org-a"] = rewrap.OrgWrapKeyRow{
+		OrgID:               "org-a",
+		Suite:               crypto.SuiteXWing,
+		EncryptedPrivateKey: wrapCT,
+	}
+	f.store.grants["org-a"] = rewrap.BootstrapGrantRow{
+		OrgID:        "org-a",
+		SessionToken: grantCT,
+	}
+
+	out, err := f.run(t, false)
+	if err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if !strings.Contains(out, "org_wrap_keys scanned=1 rewrapped=1 failed=0\n") {
+		t.Fatalf("report:\n%s", out)
+	}
+	if !strings.Contains(out, "org_bootstrap_grants scanned=1 rewrapped=1 failed=0\n") {
+		t.Fatalf("report:\n%s", out)
+	}
+	if f.store.updates != 8 || f.store.commits != 1 {
+		t.Fatalf("updates=%d commits=%d", f.store.updates, f.store.commits)
+	}
+
+	rewrappedWrap := f.store.ciphertext("wrap:org-a")
+	if bytes.Equal(rewrappedWrap, wrapCT) {
+		t.Fatal("org wrap key was not rewrapped")
+	}
+	got := mustOpen(t, f.newKey, "org-a", rewrappedWrap, wrapAAD)
+	if !bytes.Equal(got, wrapPlain) {
+		t.Fatal("org wrap key did not open with the new root key")
+	}
+	crypto.ZeroizeBytes(got)
+	mustNotOpen(t, f.oldKey, "org-a", rewrappedWrap, wrapAAD)
+
+	rewrappedGrant := f.store.ciphertext("grant:org-a")
+	if bytes.Equal(rewrappedGrant, grantCT) {
+		t.Fatal("bootstrap grant was not rewrapped")
+	}
+	got = mustOpen(t, f.newKey, "org-a", rewrappedGrant, grantAAD)
+	if !bytes.Equal(got, grantPlain) {
+		t.Fatal("bootstrap grant did not open with the new root key")
+	}
+	crypto.ZeroizeBytes(got)
+	mustNotOpen(t, f.oldKey, "org-a", rewrappedGrant, grantAAD)
 }
 
 func TestOutputOmitsKeyHex(t *testing.T) {
@@ -619,7 +681,7 @@ func TestLoadCurrentRootKey(t *testing.T) {
 
 func wantReport(mode string, kvRewrapped, kvFailed, certRewrapped, certFailed, memberScanned, memberRewrapped, memberFailed int) string {
 	total := 3 + 2 + memberScanned
-	return fmt.Sprintf("mode=%s orgs=2\ntotal scanned=%d\nkey_versions scanned=3 rewrapped=%d failed=%d\ncertificates cert_type=%s scanned=2 rewrapped=%d failed=%d\ncertificates cert_type=%s scanned=%d rewrapped=%d failed=%d\n",
+	return fmt.Sprintf("mode=%s orgs=2\ntotal scanned=%d\nkey_versions scanned=3 rewrapped=%d failed=%d\ncertificates cert_type=%s scanned=2 rewrapped=%d failed=%d\ncertificates cert_type=%s scanned=%d rewrapped=%d failed=%d\norg_wrap_keys scanned=0 rewrapped=0 failed=0\norg_bootstrap_grants scanned=0 rewrapped=0 failed=0\n",
 		mode, total, kvRewrapped, kvFailed, rewrap.CertTypeOrgIntermediateCA, certRewrapped, certFailed, rewrap.CertTypeMember, memberScanned, memberRewrapped, memberFailed)
 }
 
@@ -637,7 +699,7 @@ func assertUnknownCommitGuidance(t *testing.T, text string) {
 		"conclusive only if it exits 0",
 		"reports zero failures",
 		"scanned at least one in-scope row",
-		"key_versions + certificates scanned > 0",
+		"key_versions + certificates + org_wrap_keys + org_bootstrap_grants scanned > 0",
 		"total scanned",
 		"the commit did not land",
 		"the commit landed",
@@ -887,6 +949,8 @@ func (denyStore) Begin(context.Context, bool) (rewrap.Tx, error) {
 type memStore struct {
 	kvs         map[string]rewrap.KeyVersionRow
 	certs       map[string]rewrap.CertificateRow
+	wrapKeys    map[string]rewrap.OrgWrapKeyRow
+	grants      map[string]rewrap.BootstrapGrantRow
 	read        map[string]bool
 	listedTypes []string
 	active      bool
@@ -899,9 +963,11 @@ type memStore struct {
 
 func newMemStore() *memStore {
 	return &memStore{
-		kvs:   map[string]rewrap.KeyVersionRow{},
-		certs: map[string]rewrap.CertificateRow{},
-		read:  map[string]bool{},
+		kvs:      map[string]rewrap.KeyVersionRow{},
+		certs:    map[string]rewrap.CertificateRow{},
+		wrapKeys: map[string]rewrap.OrgWrapKeyRow{},
+		grants:   map[string]rewrap.BootstrapGrantRow{},
+		read:     map[string]bool{},
 	}
 }
 
@@ -918,12 +984,16 @@ func (s *memStore) Begin(ctx context.Context, readOnly bool) (rewrap.Tx, error) 
 	}
 	s.begins = append(s.begins, readOnly)
 	return &memTx{
-		store:       s,
-		readOnly:    readOnly,
-		kvs:         cloneKeyVersions(s.kvs),
-		certs:       cloneCerts(s.certs),
-		kvOverlay:   map[string][]byte{},
-		certOverlay: map[string][]byte{},
+		store:        s,
+		readOnly:     readOnly,
+		kvs:          cloneKeyVersions(s.kvs),
+		certs:        cloneCerts(s.certs),
+		wrapKeys:     cloneWrapKeys(s.wrapKeys),
+		grants:       cloneGrants(s.grants),
+		kvOverlay:    map[string][]byte{},
+		certOverlay:  map[string][]byte{},
+		wrapOverlay:  map[string][]byte{},
+		grantOverlay: map[string][]byte{},
 	}, nil
 }
 
@@ -934,28 +1004,48 @@ func (s *memStore) ciphertext(id string) []byte {
 	if row, ok := s.certs[id]; ok {
 		return append([]byte(nil), row.EncryptedPrivateKey...)
 	}
+	if strings.HasPrefix(id, "wrap:") {
+		if row, ok := s.wrapKeys[strings.TrimPrefix(id, "wrap:")]; ok {
+			return append([]byte(nil), row.EncryptedPrivateKey...)
+		}
+	}
+	if strings.HasPrefix(id, "grant:") {
+		if row, ok := s.grants[strings.TrimPrefix(id, "grant:")]; ok {
+			return append([]byte(nil), row.SessionToken...)
+		}
+	}
 	return nil
 }
 
 func (s *memStore) snapshot() map[string][]byte {
-	out := make(map[string][]byte, len(s.kvs)+len(s.certs))
+	out := make(map[string][]byte, len(s.kvs)+len(s.certs)+len(s.wrapKeys)+len(s.grants))
 	for id := range s.kvs {
 		out[id] = s.ciphertext(id)
 	}
 	for id := range s.certs {
 		out[id] = s.ciphertext(id)
 	}
+	for id := range s.wrapKeys {
+		out["wrap:"+id] = s.ciphertext("wrap:" + id)
+	}
+	for id := range s.grants {
+		out["grant:"+id] = s.ciphertext("grant:" + id)
+	}
 	return out
 }
 
 type memTx struct {
-	store       *memStore
-	readOnly    bool
-	kvs         map[string]rewrap.KeyVersionRow
-	certs       map[string]rewrap.CertificateRow
-	kvOverlay   map[string][]byte
-	certOverlay map[string][]byte
-	closed      bool
+	store        *memStore
+	readOnly     bool
+	kvs          map[string]rewrap.KeyVersionRow
+	certs        map[string]rewrap.CertificateRow
+	wrapKeys     map[string]rewrap.OrgWrapKeyRow
+	grants       map[string]rewrap.BootstrapGrantRow
+	kvOverlay    map[string][]byte
+	certOverlay  map[string][]byte
+	wrapOverlay  map[string][]byte
+	grantOverlay map[string][]byte
+	closed       bool
 }
 
 func (t *memTx) ListKeyVersions(context.Context) ([]rewrap.KeyVersionRow, error) {
@@ -1040,6 +1130,78 @@ func (t *memTx) ReadCertificate(_ context.Context, id string) ([]byte, error) {
 	return append([]byte(nil), row.EncryptedPrivateKey...), nil
 }
 
+func (t *memTx) ListOrgWrapKeys(context.Context) ([]rewrap.OrgWrapKeyRow, error) {
+	ids := make([]string, 0, len(t.wrapKeys))
+	for id := range t.wrapKeys {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]rewrap.OrgWrapKeyRow, 0, len(ids))
+	for _, id := range ids {
+		row := t.wrapKeys[id]
+		t.store.read["wrap:"+id] = true
+		row.EncryptedPrivateKey = append([]byte(nil), row.EncryptedPrivateKey...)
+		out = append(out, row)
+	}
+	return out, nil
+}
+
+func (t *memTx) UpdateOrgWrapKey(_ context.Context, orgID string, encryptedPrivateKey []byte) error {
+	t.store.updates++
+	if _, ok := t.wrapKeys[orgID]; !ok {
+		return fmt.Errorf("org wrap key not in transaction")
+	}
+	t.wrapOverlay[orgID] = append([]byte(nil), encryptedPrivateKey...)
+	return nil
+}
+
+func (t *memTx) ReadOrgWrapKey(_ context.Context, orgID string) ([]byte, error) {
+	if ct, ok := t.wrapOverlay[orgID]; ok {
+		return append([]byte(nil), ct...), nil
+	}
+	row, ok := t.wrapKeys[orgID]
+	if !ok {
+		return nil, fmt.Errorf("org wrap key not in transaction")
+	}
+	return append([]byte(nil), row.EncryptedPrivateKey...), nil
+}
+
+func (t *memTx) ListBootstrapGrants(context.Context) ([]rewrap.BootstrapGrantRow, error) {
+	ids := make([]string, 0, len(t.grants))
+	for id := range t.grants {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]rewrap.BootstrapGrantRow, 0, len(ids))
+	for _, id := range ids {
+		row := t.grants[id]
+		t.store.read["grant:"+id] = true
+		row.SessionToken = append([]byte(nil), row.SessionToken...)
+		out = append(out, row)
+	}
+	return out, nil
+}
+
+func (t *memTx) UpdateBootstrapGrant(_ context.Context, orgID string, sessionToken []byte) error {
+	t.store.updates++
+	if _, ok := t.grants[orgID]; !ok {
+		return fmt.Errorf("bootstrap grant not in transaction")
+	}
+	t.grantOverlay[orgID] = append([]byte(nil), sessionToken...)
+	return nil
+}
+
+func (t *memTx) ReadBootstrapGrant(_ context.Context, orgID string) ([]byte, error) {
+	if ct, ok := t.grantOverlay[orgID]; ok {
+		return append([]byte(nil), ct...), nil
+	}
+	row, ok := t.grants[orgID]
+	if !ok {
+		return nil, fmt.Errorf("bootstrap grant not in transaction")
+	}
+	return append([]byte(nil), row.SessionToken...), nil
+}
+
 func (t *memTx) Commit(context.Context) error {
 	if t.closed {
 		return fmt.Errorf("transaction is closed")
@@ -1060,6 +1222,16 @@ func (t *memTx) Commit(context.Context) error {
 		row := t.store.certs[id]
 		row.EncryptedPrivateKey = append([]byte(nil), ct...)
 		t.store.certs[id] = row
+	}
+	for id, ct := range t.wrapOverlay {
+		row := t.store.wrapKeys[id]
+		row.EncryptedPrivateKey = append([]byte(nil), ct...)
+		t.store.wrapKeys[id] = row
+	}
+	for id, ct := range t.grantOverlay {
+		row := t.store.grants[id]
+		row.SessionToken = append([]byte(nil), ct...)
+		t.store.grants[id] = row
 	}
 	t.closed = true
 	t.store.commits++
@@ -1088,6 +1260,24 @@ func cloneCerts(in map[string]rewrap.CertificateRow) map[string]rewrap.Certifica
 	out := make(map[string]rewrap.CertificateRow, len(in))
 	for id, row := range in {
 		row.EncryptedPrivateKey = append([]byte(nil), row.EncryptedPrivateKey...)
+		out[id] = row
+	}
+	return out
+}
+
+func cloneWrapKeys(in map[string]rewrap.OrgWrapKeyRow) map[string]rewrap.OrgWrapKeyRow {
+	out := make(map[string]rewrap.OrgWrapKeyRow, len(in))
+	for id, row := range in {
+		row.EncryptedPrivateKey = append([]byte(nil), row.EncryptedPrivateKey...)
+		out[id] = row
+	}
+	return out
+}
+
+func cloneGrants(in map[string]rewrap.BootstrapGrantRow) map[string]rewrap.BootstrapGrantRow {
+	out := make(map[string]rewrap.BootstrapGrantRow, len(in))
+	for id, row := range in {
+		row.SessionToken = append([]byte(nil), row.SessionToken...)
 		out[id] = row
 	}
 	return out

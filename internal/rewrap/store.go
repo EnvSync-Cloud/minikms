@@ -35,6 +35,21 @@ type CertificateRow struct {
 	EncryptedPrivateKey []byte
 }
 
+// OrgWrapKeyRow is one org_wrap_keys ciphertext, sealed with
+// AAD wrap-key:<org_id>:<suite hex>.
+type OrgWrapKeyRow struct {
+	OrgID               string
+	Suite               uint16
+	EncryptedPrivateKey []byte
+}
+
+// BootstrapGrantRow is one org_bootstrap_grants session token, sealed with
+// AAD bootstrap-session:<org_id>.
+type BootstrapGrantRow struct {
+	OrgID        string
+	SessionToken []byte
+}
+
 // Store is the database surface used by a root-key rewrap.
 type Store interface {
 	// HasActiveRootEscrow reports whether an active escrow set exists for the
@@ -53,6 +68,12 @@ type Tx interface {
 	UpdateCertificate(ctx context.Context, id string, encryptedPrivateKey []byte) error
 	ReadKeyVersion(ctx context.Context, id string) ([]byte, error)
 	ReadCertificate(ctx context.Context, id string) ([]byte, error)
+	ListOrgWrapKeys(ctx context.Context) ([]OrgWrapKeyRow, error)
+	UpdateOrgWrapKey(ctx context.Context, orgID string, encryptedPrivateKey []byte) error
+	ReadOrgWrapKey(ctx context.Context, orgID string) ([]byte, error)
+	ListBootstrapGrants(ctx context.Context) ([]BootstrapGrantRow, error)
+	UpdateBootstrapGrant(ctx context.Context, orgID string, sessionToken []byte) error
+	ReadBootstrapGrant(ctx context.Context, orgID string) ([]byte, error)
 	Commit(ctx context.Context) error
 	Rollback(ctx context.Context) error
 }

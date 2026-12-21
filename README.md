@@ -132,6 +132,7 @@ All configuration is via environment variables:
 | `MINIKMS_HKDF_SALT` | No | `envsync-minikms-v1` | HKDF salt for key derivation |
 | `MINIKMS_TLS_ENABLED` | No | `false` | Enable mTLS for gRPC. Startup refuses to listen when this is false unless `MINIKMS_ALLOW_INSECURE=true` |
 | `MINIKMS_ALLOW_INSECURE` | No | `false` | Local-development opt-in for a plaintext listener. Do not set this in production |
+| `MINIKMS_HYBRID_KEM_MODE` | No | `off` | `on` writes vault layer 2 and member wraps as X-Wing MKHW/MKHM. Reads of hybrid blobs work when this is `off`. Unknown values refuse startup |
 | `MINIKMS_REFLECTION_ENABLED` | No | `false` | Register gRPC server reflection. Off unless set to true |
 | `MINIKMS_TLS_CERT` | Required if TLS | — | TLS certificate file path |
 | `MINIKMS_TLS_KEY` | Required if TLS | — | TLS private key file path |
@@ -149,7 +150,7 @@ the same material. See the [Kubernetes HA deployment guide](docs/kubernetes-ha-d
 
 ### Prerequisites
 
-- Go 1.24+
+- Go 1.26+
 - PostgreSQL 15+
 - Redis 7+
 
@@ -162,6 +163,7 @@ psql $MINIKMS_DB_URL -f migrations/001_initial_schema.sql
 psql $MINIKMS_DB_URL -f migrations/002_vault_storage.sql
 psql $MINIKMS_DB_URL -f migrations/003_escrow_recovery.sql
 psql $MINIKMS_DB_URL -f migrations/004_multi_replica_ha.sql
+psql $MINIKMS_DB_URL -f migrations/009_org_wrap_keys.sql
 ```
 
 This creates the key, token, certificate, revocation, audit, vault, and versioned
@@ -254,7 +256,7 @@ make docker-build
 docker compose up minikms
 ```
 
-The Dockerfile uses a multi-stage build (Go 1.24 builder → Alpine 3.21 runtime) and exposes port 50051.
+The Dockerfile uses a multi-stage build (Go 1.26 builder → Alpine 3.21 runtime) and exposes port 50051.
 
 ### Docker Compose
 

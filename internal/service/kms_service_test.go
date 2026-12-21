@@ -101,6 +101,50 @@ func TestKMSService_DecryptAfterRotation(t *testing.T) {
 	}
 }
 
+func TestKMSService_ReEncrypt(t *testing.T) {
+	ctx := ctxForTenant("org-re")
+	svc := setupKMSService(t)
+
+	enc, err := svc.Encrypt(ctx, &EncryptRequest{
+		TenantID: "org-re", ScopeID: "app-re",
+		Plaintext: []byte("move-me"), AAD: "source-aad",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	re, err := svc.ReEncrypt(ctx, &ReEncryptRequest{
+		TenantID: "org-re", ScopeID: "app-re",
+		Ciphertext: enc.Ciphertext, SourceAAD: "source-aad",
+		TargetAAD: "target-aad", SourceKeyVersionID: enc.KeyVersionID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if re.Ciphertext == "" || re.KeyVersionID == "" {
+		t.Fatal("empty re-encrypt response")
+	}
+
+	got, err := svc.Decrypt(ctx, &DecryptRequest{
+		TenantID: "org-re", ScopeID: "app-re",
+		Ciphertext: re.Ciphertext, AAD: "target-aad",
+		KeyVersionID: re.KeyVersionID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got.Plaintext, []byte("move-me")) {
+		t.Fatalf("plaintext = %q", got.Plaintext)
+	}
+	if _, err := svc.Decrypt(ctx, &DecryptRequest{
+		TenantID: "org-re", ScopeID: "app-re",
+		Ciphertext: re.Ciphertext, AAD: "source-aad",
+		KeyVersionID: re.KeyVersionID,
+	}); err == nil {
+		t.Fatal("target ciphertext opened with source AAD")
+	}
+}
+
 func TestKMSService_EncryptDecrypt(t *testing.T) {
 	ctx := ctxForTenant("org1")
 	svc := setupKMSService(t)

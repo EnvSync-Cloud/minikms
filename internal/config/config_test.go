@@ -63,6 +63,15 @@ func TestLoad_Defaults(t *testing.T) {
 	if cfg.EscrowCustodians != "custodian-1,custodian-2,custodian-3,custodian-4,custodian-5" {
 		t.Errorf("EscrowCustodians = %q", cfg.EscrowCustodians)
 	}
+	if cfg.HybridKEMMode != "off" {
+		t.Errorf("HybridKEMMode = %q, want off", cfg.HybridKEMMode)
+	}
+	if cfg.HybridWritesEnabled() {
+		t.Error("hybrid writes enabled by default")
+	}
+	if err := cfg.ValidateHybridKEM(); err != nil {
+		t.Errorf("ValidateHybridKEM() = %v", err)
+	}
 	if cfg.DPoPMode != "off" {
 		t.Errorf("DPoPMode = %q, want off", cfg.DPoPMode)
 	}
@@ -215,5 +224,30 @@ func TestLoad_AllowInsecurePermitsPlaintext(t *testing.T) {
 	}
 	if !cfg.MayServePlaintext() {
 		t.Fatal("explicit MINIKMS_ALLOW_INSECURE must permit plaintext when TLS is disabled")
+	}
+}
+
+func TestValidateHybridKEM(t *testing.T) {
+	t.Setenv("MINIKMS_DB_URL", "postgres://localhost/test")
+	t.Setenv("MINIKMS_REDIS_URL", "redis://localhost:6379/0")
+	t.Setenv("MINIKMS_HYBRID_KEM_MODE", "on")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.HybridWritesEnabled() {
+		t.Fatal("on must enable hybrid writes")
+	}
+	if err := cfg.ValidateHybridKEM(); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("MINIKMS_HYBRID_KEM_MODE", "hybrid")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.ValidateHybridKEM(); err == nil {
+		t.Fatal("unknown mode accepted")
 	}
 }

@@ -41,7 +41,7 @@ var ErrCommittedReportFailed = errors.New("rewrap COMMITTED but the report could
 // keep miniKMS stopped, and choose the old or new key only when that
 // key's dry-run check is conclusive. A check is conclusive only if it
 // exits 0, reports zero failures, and scanned at least one in-scope row
-// (key_versions scanned plus certificates scanned is greater than zero).
+// (key_versions + certificates + org_wrap_keys + org_bootstrap_grants scanned > 0).
 // If both checks scan zero rows, or neither is conclusive, the outcome
 // stays unknown. A failed check, and a dry-run that scanned no in-scope
 // rows, are not evidence that the commit did not land. Failures known to
@@ -52,7 +52,7 @@ var ErrCommitOutcomeUnknown = errors.New("rewrap commit outcome is unknown; keep
 	"Check A: dry-run with the old key as MINIKMS_ROOT_KEY_FILE and a valid, distinct trial key " +
 	"(a freshly generated 32-byte hex key in a mode-0600 file, different from both the old and new keys) as --new-key-file. " +
 	"Check B: dry-run with the new key as MINIKMS_ROOT_KEY_FILE and the same valid, distinct trial key as --new-key-file. " +
-	"A check is conclusive only if it exits 0, reports zero failures, and scanned at least one in-scope row (key_versions + certificates scanned > 0, printed as total scanned). " +
+	"A check is conclusive only if it exits 0, reports zero failures, and scanned at least one in-scope row (key_versions + certificates + org_wrap_keys + org_bootstrap_grants scanned > 0, printed as total scanned). " +
 	"Unset MINIKMS_ROOT_KEY before either check when the key is passed in MINIKMS_ROOT_KEY_FILE. " +
 	"Check A alone is not proof the commit did not land while the server can still finish it. " +
 	"Repeat both checks only after that database session is gone. " +
@@ -86,10 +86,21 @@ type report struct {
 	orgs         int
 	keyVersions  counts
 	certificates []certCounts
+	wrapKeys     counts
+	bootstrap    counts
 }
 
+type rowKind int
+
+const (
+	kindKeyVersion rowKind = iota
+	kindCertificate
+	kindOrgWrapKey
+	kindBootstrapGrant
+)
+
 type sealedRow struct {
-	cert   bool
+	kind   rowKind
 	id     string
 	orgID  string
 	aad    []byte
@@ -226,6 +237,14 @@ func rewrapTx(ctx context.Context, tx Tx, opts Options, secrets *secretBufs) (re
 	if err != nil {
 		return report{}, err
 	}
+	wrapKeys, err := tx.ListOrgWrapKeys(ctx)
+	if err != nil {
+		return report{}, err
+	}
+	grants, err := tx.ListBootstrapGrants(ctx)
+	if err != nil {
+		return report{}, err
+	}
 	for _, row := range certs {
 		if !allowlisted(row.CertType, certTypes) {
 			return report{}, fmt.Errorf("refusing certificate outside the rewrap allowlist")
@@ -236,7 +255,7 @@ func rewrapTx(ctx context.Context, tx Tx, opts Options, secrets *secretBufs) (re
 	orgs := make(map[string]struct{})
 	oldCache := make(map[string][]byte)
 	newCache := make(map[string][]byte)
-	work := make([]sealedRow, 0, len(keyVersions)+len(certs))
+	work := make([]sealedRow, 0, len(keyVersions)+len(certs)+len(wrapKeys)+len(grants))
 
 	for _, row := range keyVersions {
 		rep.keyVersions.scanned++
@@ -247,6 +266,7 @@ func rewrapTx(ctx context.Context, tx Tx, opts Options, secrets *secretBufs) (re
 			continue
 		}
 		work = append(work, sealedRow{
+			kind:  kindKeyVersion,
 			id:    row.ID,
 			orgID: row.OrgID,
 			aad:   dekAAD(row.OrgID),
@@ -271,10 +291,47 @@ func rewrapTx(ctx context.Context, tx Tx, opts Options, secrets *secretBufs) (re
 			continue
 		}
 		work = append(work, sealedRow{
-			cert:  true,
+			kind:  kindCertificate,
 			id:    row.ID,
 			orgID: row.OrgID,
 			aad:   aad,
+			plain: plain,
+		})
+	}
+
+	for _, row := range wrapKeys {
+		rep.wrapKeys.scanned++
+		noteOrg(orgs, row.OrgID)
+		plain, openErr := openWith(secrets, oldCache, opts.OldKey, row.OrgID, row.EncryptedPrivateKey, keys.OrgWrapKeyAAD(row.OrgID, row.Suite))
+		if openErr != nil {
+			rep.wrapKeys.failed++
+			continue
+		}
+		work = append(work, sealedRow{
+			kind:  kindOrgWrapKey,
+			id:    row.OrgID,
+			orgID: row.OrgID,
+			aad:   keys.OrgWrapKeyAAD(row.OrgID, row.Suite),
+			plain: plain,
+		})
+	}
+
+	for _, row := range grants {
+		if len(row.SessionToken) == 0 {
+			continue
+		}
+		rep.bootstrap.scanned++
+		noteOrg(orgs, row.OrgID)
+		plain, openErr := openWith(secrets, oldCache, opts.OldKey, row.OrgID, row.SessionToken, keys.BootstrapSessionAAD(row.OrgID))
+		if openErr != nil {
+			rep.bootstrap.failed++
+			continue
+		}
+		work = append(work, sealedRow{
+			kind:  kindBootstrapGrant,
+			id:    row.OrgID,
+			orgID: row.OrgID,
+			aad:   keys.BootstrapSessionAAD(row.OrgID),
 			plain: plain,
 		})
 	}
@@ -329,7 +386,7 @@ func (r *report) cert(certType string) *certCounts {
 }
 
 func (r report) failCount() int {
-	n := r.keyVersions.failed
+	n := r.keyVersions.failed + r.wrapKeys.failed + r.bootstrap.failed
 	for _, c := range r.certificates {
 		n += c.failed
 	}
@@ -338,7 +395,7 @@ func (r report) failCount() int {
 
 // scannedCount sums in-scope rows. The report prints it as "total scanned".
 func (r report) scannedCount() int {
-	n := r.keyVersions.scanned
+	n := r.keyVersions.scanned + r.wrapKeys.scanned + r.bootstrap.scanned
 	for _, c := range r.certificates {
 		n += c.scanned
 	}
@@ -347,6 +404,8 @@ func (r report) scannedCount() int {
 
 func (r *report) markRewrapped() {
 	r.keyVersions.rewrapped = r.keyVersions.scanned - r.keyVersions.failed
+	r.wrapKeys.rewrapped = r.wrapKeys.scanned - r.wrapKeys.failed
+	r.bootstrap.rewrapped = r.bootstrap.scanned - r.bootstrap.failed
 	for i := range r.certificates {
 		r.certificates[i].rewrapped = r.certificates[i].scanned - r.certificates[i].failed
 	}
@@ -448,9 +507,14 @@ func reseal(secrets *secretBufs, cache map[string][]byte, root []byte, item seal
 
 func writeAndVerify(ctx context.Context, tx Tx, secrets *secretBufs, oldCache, newCache map[string][]byte, oldRoot, newRoot []byte, item sealedRow) error {
 	var err error
-	if item.cert {
+	switch item.kind {
+	case kindCertificate:
 		err = tx.UpdateCertificate(ctx, item.id, item.sealed)
-	} else {
+	case kindOrgWrapKey:
+		err = tx.UpdateOrgWrapKey(ctx, item.id, item.sealed)
+	case kindBootstrapGrant:
+		err = tx.UpdateBootstrapGrant(ctx, item.id, item.sealed)
+	default:
 		err = tx.UpdateKeyVersion(ctx, item.id, item.sealed)
 	}
 	if err != nil {
@@ -458,9 +522,14 @@ func writeAndVerify(ctx context.Context, tx Tx, secrets *secretBufs, oldCache, n
 	}
 
 	var got []byte
-	if item.cert {
+	switch item.kind {
+	case kindCertificate:
 		got, err = tx.ReadCertificate(ctx, item.id)
-	} else {
+	case kindOrgWrapKey:
+		got, err = tx.ReadOrgWrapKey(ctx, item.id)
+	case kindBootstrapGrant:
+		got, err = tx.ReadBootstrapGrant(ctx, item.id)
+	default:
 		got, err = tx.ReadKeyVersion(ctx, item.id)
 	}
 	if err != nil {
@@ -511,6 +580,10 @@ func writeReport(w io.Writer, rep report) error {
 		_, _ = fmt.Fprintf(&b, "certificates cert_type=%s scanned=%d rewrapped=%d failed=%d\n",
 			c.certType, c.scanned, c.rewrapped, c.failed)
 	}
+	_, _ = fmt.Fprintf(&b, "org_wrap_keys scanned=%d rewrapped=%d failed=%d\n",
+		rep.wrapKeys.scanned, rep.wrapKeys.rewrapped, rep.wrapKeys.failed)
+	_, _ = fmt.Fprintf(&b, "org_bootstrap_grants scanned=%d rewrapped=%d failed=%d\n",
+		rep.bootstrap.scanned, rep.bootstrap.rewrapped, rep.bootstrap.failed)
 	_, err := io.WriteString(w, b.String())
 	return err
 }

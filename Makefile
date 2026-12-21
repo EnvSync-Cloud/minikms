@@ -8,6 +8,7 @@ build:
 	$(GO) build -o bin/minikms-escrow ./cmd/minikms-escrow
 	$(GO) build -o bin/minikms-wrap-member-keys ./cmd/minikms-wrap-member-keys
 	$(GO) build -o bin/minikms-rewrap ./cmd/minikms-rewrap
+	$(GO) build -o bin/minikms-backfill ./cmd/minikms-backfill
 
 run: build
 	./bin/$(BINARY_NAME)
