@@ -81,17 +81,8 @@ func (s *KMSService) Encrypt(ctx context.Context, req *EncryptRequest) (*Encrypt
 		return nil, internalError("failed to track encryption", err)
 	}
 
-	// Auto-rotate if needed. Audit after the RPC returns, so detach from ctx.
 	if status == crypto.KeyStatusRotatePending {
-		tenantID := principal.TenantID
-		actorID := principal.ActorID
-		scopeID := req.ScopeID
-		versionID := keyVersionID
-		go func() {
-			_ = s.auditLogger.Log(context.Background(), tenantID,
-				"key_rotation_pending", actorID,
-				fmt.Sprintf("Key %s approaching max encryptions for scope %s", versionID, scopeID), "")
-		}()
+		s.emitRotationPending(principal.TenantID, principal.ActorID, req.ScopeID, keyVersionID)
 	}
 
 	return &EncryptResponse{
@@ -311,6 +302,104 @@ func (s *KMSService) BatchDecrypt(ctx context.Context, req *BatchDecryptRequest)
 			len(req.Items), req.ScopeID, strings.Join(keyVersionIDs, ",")), "")
 
 	return &BatchDecryptResponse{Items: results}, nil
+}
+
+// ReEncryptRequest decrypts with a source key version and AAD, then encrypts
+// with the active DEK and a target AAD.
+type ReEncryptRequest struct {
+	TenantID           string
+	ScopeID            string
+	Ciphertext         string
+	SourceAAD          string
+	TargetAAD          string
+	SourceKeyVersionID string
+}
+
+// ReEncryptResponse is the newly sealed ciphertext under the active DEK.
+type ReEncryptResponse struct {
+	Ciphertext   string
+	KeyVersionID string
+}
+
+// ReEncrypt opens ciphertext with the source DEK and AAD, then seals it with
+// the current DEK and the target AAD.
+func (s *KMSService) ReEncrypt(ctx context.Context, req *ReEncryptRequest) (*ReEncryptResponse, error) {
+	if req == nil {
+		return nil, invalidArgument("request is required")
+	}
+	if err := requireFields(
+		requiredField("tenant_id", req.TenantID),
+		requiredField("scope_id", req.ScopeID),
+		requiredField("ciphertext", req.Ciphertext),
+		requiredField("source_key_version_id", req.SourceKeyVersionID),
+	); err != nil {
+		return nil, err
+	}
+	principal, err := authenticatedTenant(ctx, req.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireScope(principal, "vault:read"); err != nil {
+		return nil, err
+	}
+	if err := requireScope(principal, "vault:write"); err != nil {
+		return nil, err
+	}
+	if err := requireMachineBinding(principal, req.ScopeID); err != nil {
+		return nil, err
+	}
+
+	ciphertext, err := base64.StdEncoding.DecodeString(req.Ciphertext)
+	if err != nil {
+		return nil, NewDomainError(ErrorInvalidArgument, "ciphertext must be valid base64", err)
+	}
+
+	sourceDEK, err := s.dekManager.GetDEKByVersion(ctx, principal.TenantID, req.ScopeID, req.SourceKeyVersionID)
+	if err != nil {
+		return nil, classifyKeyVersionError(err)
+	}
+	defer zeroize(sourceDEK)
+
+	plain, err := crypto.Decrypt(sourceDEK, ciphertext, []byte(req.SourceAAD))
+	if err != nil {
+		return nil, NewDomainError(ErrorInvalidArgument, "ciphertext could not be decrypted", err)
+	}
+	defer zeroize(plain)
+
+	destDEK, destID, err := s.dekManager.GetOrCreateDEK(ctx, principal.TenantID, req.ScopeID)
+	if err != nil {
+		return nil, internalError("failed to get DEK", err)
+	}
+	defer zeroize(destDEK)
+
+	sealed, err := crypto.Encrypt(destDEK, plain, []byte(req.TargetAAD))
+	if err != nil {
+		return nil, internalError("encryption failed", err)
+	}
+
+	status, err := s.dekManager.IncrementAndCheckRotation(ctx, destID)
+	if err != nil {
+		return nil, internalError("failed to track encryption", err)
+	}
+	_ = s.auditLogger.Log(ctx, principal.TenantID, "reencrypt", principal.ActorID,
+		fmt.Sprintf("Re-encrypted data for scope %s from key version %s to %s", req.ScopeID, req.SourceKeyVersionID, destID), "")
+
+	if status == crypto.KeyStatusRotatePending {
+		s.emitRotationPending(principal.TenantID, principal.ActorID, req.ScopeID, destID)
+	}
+
+	return &ReEncryptResponse{
+		Ciphertext:   base64.StdEncoding.EncodeToString(sealed),
+		KeyVersionID: destID,
+	}, nil
+}
+
+func (s *KMSService) emitRotationPending(tenantID, actorID, scopeID, versionID string) {
+	go func() {
+		_ = s.auditLogger.Log(context.Background(), tenantID,
+			"key_rotation_pending", actorID,
+			fmt.Sprintf("Key %s approaching max encryptions for scope %s", versionID, scopeID), "")
+	}()
 }
 
 func classifyKeyVersionError(err error) error {

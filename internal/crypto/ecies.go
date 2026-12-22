@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
-	"math/big"
 
 	"golang.org/x/crypto/hkdf"
 )
@@ -255,34 +254,13 @@ func marshalECPublicKey(pub *ecdsa.PublicKey) ([]byte, error) {
 	return ecdhPub.Bytes(), nil
 }
 
-// unmarshalECPublicKey parses an uncompressed point into an ecdsa.PublicKey,
-// using crypto/ecdh for validation instead of the deprecated elliptic.Unmarshal.
+// unmarshalECPublicKey parses an uncompressed point into an ecdsa.PublicKey.
 func unmarshalECPublicKey(curve elliptic.Curve, data []byte) (*ecdsa.PublicKey, error) {
-	ecdhCurve, err := ecdhCurveFromElliptic(curve)
-	if err != nil {
-		return nil, err
-	}
-
-	// Validate the point using crypto/ecdh
-	ecdhPub, err := ecdhCurve.NewPublicKey(data)
+	pub, err := ecdsa.ParseUncompressedPublicKey(curve, data)
 	if err != nil {
 		return nil, fmt.Errorf("invalid public key point: %w", err)
 	}
-
-	// Parse X, Y from uncompressed format: 0x04 || X || Y
-	raw := ecdhPub.Bytes()
-	if len(raw) < 3 || raw[0] != 0x04 {
-		return nil, fmt.Errorf("unexpected public key format")
-	}
-	byteLen := (len(raw) - 1) / 2
-	x := new(big.Int).SetBytes(raw[1 : 1+byteLen])
-	y := new(big.Int).SetBytes(raw[1+byteLen:])
-
-	return &ecdsa.PublicKey{
-		Curve: curve,
-		X:     x,
-		Y:     y,
-	}, nil
+	return pub, nil
 }
 
 // deriveHKDF derives a 32-byte AES-256 key from a shared secret using HKDF-SHA256.
@@ -318,9 +296,16 @@ func MarshalECPrivateKey(key *ecdsa.PrivateKey) []byte {
 	default:
 		curveID = 0
 	}
+	scalar, err := key.Bytes()
+	if err != nil {
+		panic("MarshalECPrivateKey: " + err.Error())
+	}
+	if len(scalar) != byteLen {
+		panic("MarshalECPrivateKey: unexpected scalar length")
+	}
 	result := make([]byte, 1+byteLen)
 	result[0] = curveID
-	key.D.FillBytes(result[1:])
+	copy(result[1:], scalar)
 	return result
 }
 
@@ -346,12 +331,10 @@ func UnmarshalECPrivateKey(data []byte) (*ecdsa.PrivateKey, error) {
 		return nil, fmt.Errorf("invalid key length: expected %d, got %d", 1+byteLen, len(data))
 	}
 
-	d := new(big.Int).SetBytes(data[1:])
-	key := new(ecdsa.PrivateKey)
-	key.PublicKey.Curve = curve
-	key.D = d
-	key.PublicKey.X, key.PublicKey.Y = curve.ScalarBaseMult(d.Bytes())
-
+	key, err := ecdsa.ParseRawPrivateKey(curve, data[1:])
+	if err != nil {
+		return nil, fmt.Errorf("invalid private key: %w", err)
+	}
 	return key, nil
 }
 

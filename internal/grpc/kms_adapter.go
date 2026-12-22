@@ -5,8 +5,6 @@ import (
 
 	pb "github.com/envsync-cloud/minikms/api/proto/minikms/v1"
 	"github.com/envsync-cloud/minikms/internal/service"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 // KMSAdapter bridges the proto KMSServiceServer interface to the internal
@@ -129,8 +127,22 @@ func (a *KMSAdapter) RotateDataKey(ctx context.Context, req *pb.RotateDataKeyReq
 	return &pb.RotateDataKeyResponse{NewKeyVersionId: resp.NewKeyVersionID}, nil
 }
 
-func (a *KMSAdapter) ReEncrypt(context.Context, *pb.ReEncryptRequest) (*pb.ReEncryptResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "ReEncrypt not implemented")
+func (a *KMSAdapter) ReEncrypt(ctx context.Context, req *pb.ReEncryptRequest) (*pb.ReEncryptResponse, error) {
+	resp, err := a.kmsSvc.ReEncrypt(ctx, &service.ReEncryptRequest{
+		TenantID:           req.TenantId,
+		ScopeID:            req.ScopeId,
+		Ciphertext:         req.Ciphertext,
+		SourceAAD:          req.SourceAad,
+		TargetAAD:          req.TargetAad,
+		SourceKeyVersionID: req.SourceKeyVersionId,
+	})
+	if err != nil {
+		return nil, toStatusError(err)
+	}
+	return &pb.ReEncryptResponse{
+		Ciphertext:   resp.Ciphertext,
+		KeyVersionId: resp.KeyVersionID,
+	}, nil
 }
 
 func (a *KMSAdapter) GetKeyInfo(ctx context.Context, req *pb.GetKeyInfoRequest) (*pb.GetKeyInfoResponse, error) {

@@ -316,11 +316,34 @@ func TestKMSAdapter_CreateDataKey(t *testing.T) {
 	}
 }
 
-func TestKMSAdapter_ReEncrypt_Unimplemented(t *testing.T) {
+func TestKMSAdapter_ReEncrypt(t *testing.T) {
 	adapter := setupKMSAdapter(t)
-	_, err := adapter.ReEncrypt(context.Background(), &pb.ReEncryptRequest{})
-	if err == nil {
-		t.Fatal("expected unimplemented error")
+	ctx := kmsPrincipalCtx("org-re")
+	enc, err := adapter.Encrypt(ctx, &pb.EncryptRequest{
+		TenantId: "org-re", ScopeId: "app-re",
+		Plaintext: []byte("adapter-re"), Aad: "src",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	re, err := adapter.ReEncrypt(ctx, &pb.ReEncryptRequest{
+		TenantId: "org-re", ScopeId: "app-re",
+		Ciphertext: enc.Ciphertext, SourceAad: "src",
+		TargetAad: "dst", SourceKeyVersionId: enc.KeyVersionId,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := adapter.Decrypt(ctx, &pb.DecryptRequest{
+		TenantId: "org-re", ScopeId: "app-re",
+		Ciphertext: re.Ciphertext, Aad: "dst",
+		KeyVersionId: re.KeyVersionId,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(dec.Plaintext) != "adapter-re" {
+		t.Fatalf("plaintext = %q", dec.Plaintext)
 	}
 }
 
@@ -551,7 +574,7 @@ func TestPKIAdapter_IssueMemberCertFromCSR(t *testing.T) {
 		t.Fatal(err)
 	}
 	pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
-	if !ok || pub.X.Cmp(key.X) != 0 || pub.Y.Cmp(key.Y) != 0 {
+	if !ok || !pub.Equal(&key.PublicKey) {
 		t.Fatal("certificate public key does not match the request")
 	}
 	if pki.ExtractOIDValue(cert, pki.OIDMemberID) != "member-csr" || pki.ExtractOIDValue(cert, pki.OIDOrgID) != "org-pki-csr" || pki.ExtractOIDValue(cert, pki.OIDRole) != "admin" {

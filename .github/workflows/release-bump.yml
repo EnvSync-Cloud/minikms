@@ -202,7 +202,7 @@ jobs:
         if: steps.guard.outputs.skip != 'true'
         uses: actions/setup-go@v5
         with:
-          go-version: "1.23"
+          go-version: "1.26"
 
       - name: Bump, tag, and push
         if: steps.guard.outputs.skip != 'true'

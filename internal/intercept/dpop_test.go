@@ -130,6 +130,37 @@ func TestServiceSessionAcceptsForwardedUserProof(t *testing.T) {
 	}
 }
 
+func TestEnforceRejectsReEncryptWithoutProof(t *testing.T) {
+	checker := &dpop.Checker{Mode: dpop.ModeEnforce, Replay: dpop.NewMemoryReplay()}
+	link := &chain{validator: &fakeValidator{scopes: []string{"vault:read", "vault:write"}}, proofs: checker}
+	ctx := sessionContext(t, metadata.MD{})
+	_, err := link.authUnary(ctx, &pb.ReEncryptRequest{}, &grpc.UnaryServerInfo{FullMethod: pb.KMSService_ReEncrypt_FullMethodName}, func(context.Context, any) (any, error) {
+		t.Fatal("ReEncrypt reached the handler without a user proof")
+		return nil, nil
+	})
+	if status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("code = %s", status.Code(err))
+	}
+}
+
+func TestEnforceAcceptsWriteProofForReEncrypt(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	userKey := newP256(t)
+	accessKey := newRSA(t)
+	token := accessToken(t, accessKey, thumbprint(t, userKey), now)
+	proof := dpopProof(t, userKey, token, "POST", "https://api.envsync.cloud/api/secrets", now)
+	checker := enforceChecker(t, accessKey, now)
+	principal := callMethod(t, checker, pb.KMSService_ReEncrypt_FullMethodName, proof, token)
+	if principal.Kind != authn.KindUser || principal.ActorID != "user-1" {
+		t.Fatalf("principal = %+v", principal)
+	}
+	getProof := dpopProofJTI(t, userKey, token, "GET", "https://api.envsync.cloud/api/secrets", now, "get-proof-jti")
+	getChecker := enforceChecker(t, accessKey, now)
+	if code := callMethodCode(t, getChecker, pb.KMSService_ReEncrypt_FullMethodName, getProof, token); code != codes.Unauthenticated {
+		t.Fatalf("GET proof code = %s", code)
+	}
+}
+
 func TestMonitorDoesNotBlock(t *testing.T) {
 	now := time.Now()
 	accessKey := newRSA(t)
@@ -159,10 +190,20 @@ func enforceChecker(t *testing.T, accessKey *rsa.PrivateKey, now time.Time) *dpo
 
 func callDecrypt(t *testing.T, checker *dpop.Checker, proof, token string, extra ...string) authn.Principal {
 	t.Helper()
+	return callMethod(t, checker, pb.KMSService_Decrypt_FullMethodName, proof, token, extra...)
+}
+
+func callDecryptCode(t *testing.T, checker *dpop.Checker, proof, token string) codes.Code {
+	t.Helper()
+	return callMethodCode(t, checker, pb.KMSService_Decrypt_FullMethodName, proof, token)
+}
+
+func callMethod(t *testing.T, checker *dpop.Checker, method, proof, token string, extra ...string) authn.Principal {
+	t.Helper()
 	ctx := incomingProof(t, proof, token, extra...)
 	link := &chain{validator: &fakeValidator{}, proofs: checker}
 	var got authn.Principal
-	_, err := link.authUnary(ctx, &pb.DecryptRequest{}, &grpc.UnaryServerInfo{FullMethod: pb.KMSService_Decrypt_FullMethodName}, func(ctx context.Context, _ any) (any, error) {
+	_, err := link.authUnary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(ctx context.Context, _ any) (any, error) {
 		var ok bool
 		got, ok = authn.FromContext(ctx)
 		if !ok {
@@ -176,11 +217,11 @@ func callDecrypt(t *testing.T, checker *dpop.Checker, proof, token string, extra
 	return got
 }
 
-func callDecryptCode(t *testing.T, checker *dpop.Checker, proof, token string) codes.Code {
+func callMethodCode(t *testing.T, checker *dpop.Checker, method, proof, token string) codes.Code {
 	t.Helper()
 	ctx := incomingProof(t, proof, token)
 	link := &chain{validator: &fakeValidator{}, proofs: checker}
-	_, err := link.authUnary(ctx, &pb.DecryptRequest{}, &grpc.UnaryServerInfo{FullMethod: pb.KMSService_Decrypt_FullMethodName}, func(context.Context, any) (any, error) {
+	_, err := link.authUnary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(context.Context, any) (any, error) {
 		return nil, nil
 	})
 	return status.Code(err)
@@ -249,10 +290,15 @@ func accessToken(t *testing.T, key *rsa.PrivateKey, jkt string, now time.Time) s
 
 func dpopProof(t *testing.T, key *ecdsa.PrivateKey, accessToken, htm, htu string, now time.Time) string {
 	t.Helper()
+	return dpopProofJTI(t, key, accessToken, htm, htu, now, "proof-jti")
+}
+
+func dpopProofJTI(t *testing.T, key *ecdsa.PrivateKey, accessToken, htm, htu string, now time.Time, jti string) string {
+	t.Helper()
 	x, y := coordinates(key)
 	sum := sha256.Sum256([]byte(accessToken))
 	tok := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
-		"jti": "proof-jti",
+		"jti": jti,
 		"htm": htm,
 		"htu": htu,
 		"iat": now.Unix(),
@@ -276,11 +322,12 @@ func thumbprint(t *testing.T, key *ecdsa.PrivateKey) string {
 }
 
 func coordinates(key *ecdsa.PrivateKey) (string, string) {
-	x := make([]byte, 32)
-	y := make([]byte, 32)
-	key.X.FillBytes(x)
-	key.Y.FillBytes(y)
-	return base64.RawURLEncoding.EncodeToString(x), base64.RawURLEncoding.EncodeToString(y)
+	raw, err := key.PublicKey.Bytes()
+	if err != nil {
+		panic(err)
+	}
+	n := (len(raw) - 1) / 2
+	return base64.RawURLEncoding.EncodeToString(raw[1 : 1+n]), base64.RawURLEncoding.EncodeToString(raw[1+n:])
 }
 
 func flipTail(tail string) string {

@@ -34,6 +34,7 @@ type VaultStore interface {
 	DestroyVaultEntry(ctx context.Context, orgID, scopeID, entryType, key string, envTypeID *string, version int) (int, error)
 	ListVaultEntries(ctx context.Context, orgID, scopeID, entryType string, envTypeID *string) ([]store.VaultListItem, error)
 	GetVaultEntryHistory(ctx context.Context, orgID, scopeID, entryType, key string, envTypeID *string) ([]*store.VaultEntry, error)
+	ListLatestVaultEntries(ctx context.Context) ([]*store.VaultEntry, error)
 }
 
 // VaultService provides zero-trust secret storage, replacing HashiCorp Vault KV v2.
@@ -46,6 +47,8 @@ type VaultService struct {
 	dekManager     *keys.AppDEKManager
 	orgKeyMgr      *keys.OrgKeyManager
 	orgCAWrapMgr   *keys.OrgCAWrapManager
+	wrapKeys       *keys.OrgWrapKeyManager
+	hybridWrites   bool
 	vaultStore     VaultStore
 	auditLogger    *audit.AuditLogger
 	sessionService *SessionService
@@ -72,6 +75,20 @@ func NewVaultService(
 func (v *VaultService) SetOrgKeyManager(mgr *keys.OrgKeyManager) {
 	if v != nil {
 		v.orgKeyMgr = mgr
+	}
+}
+
+// SetWrapKeyManager supplies the per-org X-Wing wrap-key store used to open MKHW blobs.
+func (v *VaultService) SetWrapKeyManager(mgr *keys.OrgWrapKeyManager) {
+	if v != nil {
+		v.wrapKeys = mgr
+	}
+}
+
+// SetHybridWrites enables MKHW layer-2 writes. Reads of MKHW still work when this is off.
+func (v *VaultService) SetHybridWrites(on bool) {
+	if v != nil {
+		v.hybridWrites = on
 	}
 }
 
@@ -109,15 +126,9 @@ func (v *VaultService) Write(ctx context.Context, sessionToken string, req *Vaul
 		return nil, err
 	}
 
-	// Layer 2: ECIES encrypt with Org CA public key
-	orgCAPub, err := v.getOrgCAPublicKey(ctx, req.OrgID)
+	layer2, err := v.encryptLayer2(ctx, req.OrgID, req.Value)
 	if err != nil {
 		return nil, err
-	}
-
-	eciesOutput, err := crypto.ECIESEncrypt(orgCAPub, req.Value, "envsync-ecies-v1", req.OrgID, []byte(req.OrgID))
-	if err != nil {
-		return nil, internalError("ECIES encryption failed", err)
 	}
 
 	// Layer 3: KMS envelope encryption
@@ -132,7 +143,7 @@ func (v *VaultService) Write(ctx context.Context, sessionToken string, req *Vaul
 		aad = fmt.Sprintf("%s:%s:%s:%s:%s", req.EntryType, req.OrgID, req.ScopeID, *req.EnvTypeID, req.Key)
 	}
 
-	kmsCiphertext, err := crypto.Encrypt(dek, eciesOutput, []byte(aad))
+	kmsCiphertext, err := crypto.Encrypt(dek, layer2, []byte(aad))
 	if err != nil {
 		return nil, internalError("KMS encryption failed", err)
 	}
@@ -161,11 +172,11 @@ func (v *VaultService) Write(ctx context.Context, sessionToken string, req *Vaul
 	}
 
 	_ = v.auditLogger.Log(ctx, req.OrgID, "vault_write", req.CreatedBy,
-		fmt.Sprintf("Wrote %s/%s/%s v%d", req.ScopeID, req.EntryType, req.Key, version), "")
+		fmt.Sprintf("Wrote %s/%s/%s v%d", req.ScopeID, req.EntryType, req.Key, entry.Version), "")
 
 	return &VaultWriteResponse{
 		ID:           entry.ID,
-		Version:      version,
+		Version:      entry.Version,
 		KeyVersionID: keyVersionID,
 	}, nil
 }
@@ -469,6 +480,39 @@ func (v *VaultService) getOrgCAPublicKey(ctx context.Context, orgID string) (*ec
 	return pub, nil
 }
 
+func (v *VaultService) encryptLayer2(ctx context.Context, orgID string, value []byte) ([]byte, error) {
+	if v.hybridWrites {
+		if v.wrapKeys == nil {
+			return nil, internalError("hybrid wrap key manager is not configured", nil)
+		}
+		blob, err := v.wrapKeys.Seal(ctx, orgID, value, []byte(orgID))
+		if err != nil {
+			return nil, internalError("hybrid encryption failed", err)
+		}
+		return blob, nil
+	}
+	orgCAPub, err := v.getOrgCAPublicKey(ctx, orgID)
+	if err != nil {
+		return nil, err
+	}
+	eciesOutput, err := crypto.ECIESEncrypt(orgCAPub, value, "envsync-ecies-v1", orgID, []byte(orgID))
+	if err != nil {
+		return nil, internalError("ECIES encryption failed", err)
+	}
+	return eciesOutput, nil
+}
+
+func classifyMKHWError(err error) error {
+	var suiteErr *crypto.UnsupportedSuiteError
+	if errors.As(err, &suiteErr) {
+		return NewDomainError(ErrorInvalidArgument, suiteErr.Error(), err)
+	}
+	if errors.Is(err, crypto.ErrMKHWMalformed) || errors.Is(err, crypto.ErrMKHWUnsupportedVersion) {
+		return NewDomainError(ErrorInvalidArgument, err.Error(), err)
+	}
+	return internalError("hybrid decryption failed", err)
+}
+
 // decryptEntry performs KMS unwrap (Layer 3) and optionally ECIES unwrap (Layer 2).
 func (v *VaultService) decryptEntry(ctx context.Context, session *ValidateSessionResponse, entry *store.VaultEntry, clientSideDecrypt bool) (*VaultReadResponse, error) {
 	// Layer 3: KMS unwrap
@@ -481,7 +525,7 @@ func (v *VaultService) decryptEntry(ctx context.Context, session *ValidateSessio
 	}
 	defer zeroize(dek)
 
-	eciesOutput, err := decryptVaultKMS(dek, entry)
+	inner, err := decryptVaultKMS(dek, entry)
 	if err != nil {
 		return nil, internalError("KMS decryption failed", err)
 	}
@@ -499,6 +543,27 @@ func (v *VaultService) decryptEntry(ctx context.Context, session *ValidateSessio
 		CreatedBy:    entry.CreatedBy,
 	}
 
+	if crypto.IsMKHW(inner) {
+		if clientSideDecrypt {
+			return nil, NewDomainError(ErrorFailedPrecondition, "hybrid vault entries cannot be client-side decrypted", nil)
+		}
+		if err := crypto.ValidateMKHW(inner); err != nil {
+			return nil, classifyMKHWError(err)
+		}
+		if v.wrapKeys == nil {
+			return nil, internalError("hybrid wrap key manager is not configured", nil)
+		}
+		plain, err := v.wrapKeys.Open(ctx, entry.OrgID, inner, []byte(entry.OrgID))
+		if err != nil {
+			return nil, classifyMKHWError(err)
+		}
+		resp.EncryptedValue = plain
+		_ = v.auditLogger.Log(ctx, entry.OrgID, "vault_read", session.MemberID,
+			fmt.Sprintf("Read %s/%s/%s v%d with key version %s",
+				entry.ScopeID, entry.EntryType, entry.Key, entry.Version, entry.KeyVersionID), "")
+		return resp, nil
+	}
+
 	if clientSideDecrypt {
 		// BYOK path: return ECIES blob + member wrap data for client-side decryption
 		ephPub, wrappedKey, err := v.orgCAWrapMgr.GetWrapData(ctx, entry.OrgID, session.MemberID)
@@ -508,8 +573,11 @@ func (v *VaultService) decryptEntry(ctx context.Context, session *ValidateSessio
 			}
 			return nil, internalError("failed to get member wrap data", err)
 		}
+		if crypto.IsMemberHybridEnvelope(wrappedKey) {
+			return nil, NewDomainError(ErrorFailedPrecondition, "hybrid member wraps cannot be client-side decrypted", nil)
+		}
 
-		resp.EncryptedValue = eciesOutput
+		resp.EncryptedValue = inner
 		resp.MemberWrapEphemeralPub = ephPub
 		resp.MemberWrappedOrgCAKey = wrappedKey
 	} else {
@@ -519,7 +587,7 @@ func (v *VaultService) decryptEntry(ctx context.Context, session *ValidateSessio
 		if unwrapErr != nil {
 			orgCAPrivKey = nil
 		}
-		rsaBlob, err := v.decryptVaultECIES(ctx, entry.OrgID, orgCAPrivKey, eciesOutput)
+		rsaBlob, err := v.decryptVaultECIES(ctx, entry.OrgID, orgCAPrivKey, inner)
 		if err != nil {
 			if unwrapErr != nil {
 				return nil, unwrapErr

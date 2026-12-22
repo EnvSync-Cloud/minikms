@@ -3,8 +3,11 @@
 `minikms-rewrap` re-seals data protected by organization master keys derived
 from the miniKMS root key. Each in-scope row is decrypted with the current
 root key and encrypted with the new root key, using the same associated data
-as the server. Stop miniKMS before a real run, and start it again with the
-new root key after the command commits.
+as the server. Stop miniKMS before a real run. Do not run `minikms-backfill`
+during rewrap: a concurrent wrap-key insert can be sealed to the old root after
+the command lists `org_wrap_keys`. Start miniKMS again with the new root key
+after the command commits. Apply migration `009_org_wrap_keys.sql` before
+rewrap; listing wrap keys fail-closes if that table is missing.
 
 ## Scope
 
@@ -13,10 +16,18 @@ The command reads and updates:
 - `key_versions.encrypted_key` for every row, including retired versions.
   The associated data is `dek:<org_id>`.
 - `certificates.encrypted_private_key` where `cert_type` is
-  `org_intermediate_ca`. That value is the allowlist. Active organization
-  intermediate CAs, pending organization CA CSRs, and environment CAs are
-  stored with this cert type. The associated data is
-  `org-ca-key:<org_id>:<serial_number>`.
+  `org_intermediate_ca` or `member`. Those values are the allowlist. Active
+  organization intermediate CAs, pending organization CA CSRs, and environment
+  CAs are stored as `org_intermediate_ca` with associated data
+  `org-ca-key:<org_id>:<serial_number>`. Managed member keys are stored as
+  `member` with associated data `member-key:<org_id>:<serial_number>`.
+  Envelope-encrypted member private keys are rewrapped. A non-null legacy raw
+  member private key is skipped and left unchanged; wrap those rows with
+  `minikms-wrap-member-keys` if they must be sealed to the new root.
+- `org_wrap_keys.encrypted_private_key` for every organization wrap key.
+  The associated data is `wrap-key:<org_id>:<suite hex>`.
+- `org_bootstrap_grants.session_token` for every sealed bootstrap session.
+  The associated data is `bootstrap-session:<org_id>`.
 
 Certificate rows whose `cert_type` is not on that allowlist are not read or
 updated. A null `encrypted_private_key` is not in scope. `vault_entries` and
@@ -28,7 +39,8 @@ is out of scope for this command.
 
 `MINIKMS_HKDF_SALT` must match the server. When it is unset, the command uses
 the server default. The database must already include `key_escrow_sets` so the
-active-set check can run. If that check cannot be completed, the command stops
+active-set check can run, and `org_wrap_keys` from migration 009 so wrap-key
+rows can be listed. If that check cannot be completed, the command stops
 without writing.
 
 ## Keys and database
@@ -64,10 +76,13 @@ mode=dry-run orgs=2
 total scanned=7
 key_versions scanned=4 rewrapped=4 failed=0
 certificates cert_type=org_intermediate_ca scanned=3 rewrapped=3 failed=0
+certificates cert_type=member scanned=0 rewrapped=0 failed=0
+org_wrap_keys scanned=0 rewrapped=0 failed=0
+org_bootstrap_grants scanned=0 rewrapped=0 failed=0
 ```
 
-A real run requires both flags. Stop miniKMS first. Take a database dump
-before continuing.
+A real run requires both flags. Stop miniKMS first. Do not run
+`minikms-backfill` at the same time. Take a database dump before continuing.
 
 ```sh
 bin/minikms-rewrap \
@@ -84,9 +99,11 @@ unchanged. A failure to write the count report after commit does not roll
 back. If Commit itself returns an error, the outcome is unknown: the server
 may have committed before the acknowledgement was lost.
 
-Output is counts only: `total scanned` (the sum of `key_versions` scanned
-and `certificates` scanned); `key_versions` scanned, rewrapped, and failed;
-`certificates` scanned, rewrapped, and failed per cert type; `mode=dry-run`
+Output is counts only: `total scanned` (the sum of `key_versions`,
+`certificates`, `org_wrap_keys`, and `org_bootstrap_grants` scanned);
+`key_versions` scanned, rewrapped, and failed; `certificates` scanned,
+rewrapped, and failed per cert type; `org_wrap_keys` and
+`org_bootstrap_grants` scanned, rewrapped, and failed; `mode=dry-run`
 or `mode=commit`; and `orgs`. No key material is printed.
 
 After a committed run, start miniKMS with the new root key
@@ -108,7 +125,8 @@ the old and new keys. Delete the trial key file afterwards.
 
 A check is conclusive only if it exits 0, reports zero failures, and scanned
 at least one in-scope row (`key_versions` scanned plus `certificates` scanned
-is greater than 0). The report prints that sum as `total scanned`. Exit 0
+plus `org_wrap_keys` scanned plus `org_bootstrap_grants` scanned is greater
+than 0). The report prints that sum as `total scanned`. Exit 0
 with zero failures and `total scanned=0` proves nothing: both keys can
 dry-run cleanly when no in-scope rows exist.
 

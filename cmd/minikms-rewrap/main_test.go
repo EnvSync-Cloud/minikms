@@ -165,7 +165,7 @@ func assertUnknownCommitGuidance(t *testing.T, text string) {
 		"conclusive only if it exits 0",
 		"reports zero failures",
 		"scanned at least one in-scope row",
-		"key_versions + certificates scanned > 0",
+		"key_versions + certificates + org_wrap_keys + org_bootstrap_grants scanned > 0",
 		"total scanned",
 		"the commit did not land",
 		"the commit landed",

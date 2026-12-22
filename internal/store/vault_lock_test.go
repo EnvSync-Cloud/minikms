@@ -1,0 +1,47 @@
+package store
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestVaultAdvisoryLockSQL(t *testing.T) {
+	if !strings.Contains(vaultAdvisoryLockSQL, "pg_advisory_xact_lock") {
+		t.Fatalf("lock SQL = %q", vaultAdvisoryLockSQL)
+	}
+	if vaultEnvLockKey(nil) != "" {
+		t.Fatal("nil env lock key")
+	}
+	env := "production"
+	if vaultEnvLockKey(&env) != "production" {
+		t.Fatal("env lock key")
+	}
+}
+
+func TestMigration010VaultUniqueNulls(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "migrations", "010_vault_entry_unique_nulls.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(b, []byte("UNIQUE NULLS NOT DISTINCT")) {
+		t.Fatal("migration 010 missing UNIQUE NULLS NOT DISTINCT")
+	}
+	if !bytes.Contains(b, []byte("keep_rank")) || !bytes.Contains(b, []byte("deleted_at")) {
+		t.Fatal("migration 010 missing non-destructive duplicate reconciliation")
+	}
+	if !bytes.Contains(b, []byte("vault_entry_dedup_map")) ||
+		!bytes.Contains(b, []byte("original_version")) ||
+		!bytes.Contains(b, []byte("reassigned_version")) {
+		t.Fatal("migration 010 missing vault_entry_dedup_map for Destroy of renumbered NULL-env duplicates")
+	}
+	b2, err := os.ReadFile(filepath.Join("..", "..", "migrations", "002_vault_storage.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(b2, []byte("UNIQUE NULLS NOT DISTINCT")) {
+		t.Fatal("migration 002 missing UNIQUE NULLS NOT DISTINCT")
+	}
+}

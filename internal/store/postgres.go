@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/envsync-cloud/minikms/internal/audit"
@@ -36,6 +37,24 @@ type VaultEntry struct {
 	DeletedAt      *time.Time
 	Destroyed      bool
 	CreatedBy      *string
+}
+
+// ErrVaultSourceNotCurrent is returned when a migrated vault insert finds the
+// captured source version is no longer the latest live row.
+var ErrVaultSourceNotCurrent = errors.New("vault source is no longer the latest live version")
+
+const vaultAdvisoryLockSQL = `SELECT pg_advisory_xact_lock(hashtextextended('minikms:vault:' || $1 || ':' || $2 || ':' || $3 || ':' || $4 || ':' || $5, 0))`
+
+func vaultEnvLockKey(envTypeID *string) string {
+	if envTypeID == nil {
+		return ""
+	}
+	return *envTypeID
+}
+
+func lockVaultKey(ctx context.Context, tx pgx.Tx, orgID, scopeID, entryType, key string, envTypeID *string) error {
+	_, err := tx.Exec(ctx, vaultAdvisoryLockSQL, orgID, scopeID, entryType, key, vaultEnvLockKey(envTypeID))
+	return err
 }
 
 // VaultListItem represents a summary entry for vault listing.
@@ -587,6 +606,35 @@ func (s *PostgresStore) GetOrgCA(ctx context.Context, orgID, envID string) (*pki
 	return &r, nil
 }
 
+// ListOrgIntermediateCAs returns every org-level intermediate CA row that still
+// has an encrypted private key, including revoked and pending rows left after
+// rotation. Environment CAs (env_id set) are omitted.
+func (s *PostgresStore) ListOrgIntermediateCAs(ctx context.Context, orgID string) ([]*pkistore.CertRecord, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, serial_number, cert_type, org_id, COALESCE(env_id, ''), subject_cn, cert_pem, encrypted_private_key, status, issued_at, expires_at
+		FROM certificates
+		WHERE org_id = $1
+		  AND cert_type = 'org_intermediate_ca'
+		  AND env_id IS NULL
+		  AND encrypted_private_key IS NOT NULL
+		  AND octet_length(encrypted_private_key) > 0
+		ORDER BY created_at DESC`, orgID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*pkistore.CertRecord
+	for rows.Next() {
+		var r pkistore.CertRecord
+		if err := rows.Scan(&r.ID, &r.SerialNumber, &r.CertType, &r.OrgID, &r.EnvID, &r.SubjectCN, &r.CertPEM,
+			&r.EncryptedPrivateKey, &r.Status, &r.IssuedAt, &r.ExpiresAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &r)
+	}
+	return out, rows.Err()
+}
+
 // AcquireOrgCABootstrapLock holds a PostgreSQL advisory lock on a dedicated
 // connection until release is called. It prevents concurrent replicas from
 // creating different active CA keys for the same organization.
@@ -749,13 +797,147 @@ func (s *PostgresStore) GetCertRevocationEntry(ctx context.Context, serialNumber
 // --- VaultStore interface implementation ---
 
 // WriteVaultEntry inserts a new version of a vault entry.
+// Version allocation and the insert run in one transaction under the same
+// advisory lock used by CommitMigratedVaultEntry.
 func (s *PostgresStore) WriteVaultEntry(ctx context.Context, entry *VaultEntry) error {
-	_, err := s.pool.Exec(ctx,
-		`INSERT INTO vault_entries (org_id, scope_id, entry_type, key, env_type_id, encrypted_value, key_version_id, version, created_by)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+	if entry == nil {
+		return fmt.Errorf("vault entry is required")
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockVaultKey(ctx, tx, entry.OrgID, entry.ScopeID, entry.EntryType, entry.Key, entry.EnvTypeID); err != nil {
+		return err
+	}
+
+	var id string
+	var newVersion int
+	err = tx.QueryRow(ctx, `
+		INSERT INTO vault_entries (
+			org_id, scope_id, entry_type, key, env_type_id,
+			encrypted_value, key_version_id, version, created_by
+		)
+		SELECT $1, $2, $3, $4, $5, $6, $7,
+			COALESCE((
+				SELECT MAX(version) FROM vault_entries
+				WHERE org_id = $1 AND scope_id = $2 AND entry_type = $3 AND key = $4
+				  AND env_type_id IS NOT DISTINCT FROM $5
+			), 0) + 1,
+			$8
+		RETURNING id, version`,
 		entry.OrgID, entry.ScopeID, entry.EntryType, entry.Key, entry.EnvTypeID,
-		entry.EncryptedValue, entry.KeyVersionID, entry.Version, entry.CreatedBy)
-	return err
+		entry.EncryptedValue, entry.KeyVersionID, entry.CreatedBy,
+	).Scan(&id, &newVersion)
+	if err != nil {
+		return err
+	}
+	entry.ID = id
+	entry.Version = newVersion
+	return tx.Commit(ctx)
+}
+
+// CommitMigratedVaultEntry inserts a rewritten vault version only when source
+// is still the latest live row. Version allocation and the live-status check
+// run in one transaction under an advisory lock.
+func (s *PostgresStore) CommitMigratedVaultEntry(ctx context.Context, source, migrated *VaultEntry) error {
+	if source == nil || migrated == nil {
+		return fmt.Errorf("source and migrated vault entries are required")
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockVaultKey(ctx, tx, source.OrgID, source.ScopeID, source.EntryType, source.Key, source.EnvTypeID); err != nil {
+		return err
+	}
+
+	rows, err := tx.Query(ctx, `
+		SELECT version, deleted_at, destroyed
+		FROM vault_entries
+		WHERE org_id = $1 AND scope_id = $2 AND entry_type = $3 AND key = $4
+		  AND env_type_id IS NOT DISTINCT FROM $5
+		FOR UPDATE`,
+		source.OrgID, source.ScopeID, source.EntryType, source.Key, source.EnvTypeID)
+	if err != nil {
+		return err
+	}
+	foundSourceLive := false
+	for rows.Next() {
+		var version int
+		var deletedAt *time.Time
+		var destroyed bool
+		if err := rows.Scan(&version, &deletedAt, &destroyed); err != nil {
+			rows.Close()
+			return err
+		}
+		if version == source.Version && deletedAt == nil && !destroyed {
+			foundSourceLive = true
+		}
+	}
+	closeErr := rows.Err()
+	rows.Close()
+	if closeErr != nil {
+		return closeErr
+	}
+	if !foundSourceLive {
+		return ErrVaultSourceNotCurrent
+	}
+
+	keyVersionID := migrated.KeyVersionID
+	if keyVersionID == "" {
+		keyVersionID = source.KeyVersionID
+	}
+	createdBy := migrated.CreatedBy
+
+	var newVersion int
+	err = tx.QueryRow(ctx, `
+		INSERT INTO vault_entries (
+			org_id, scope_id, entry_type, key, env_type_id,
+			encrypted_value, key_version_id, version, created_by
+		)
+		SELECT $1, $2, $3, $4, $5, $6, $7,
+			COALESCE((
+				SELECT MAX(version) FROM vault_entries
+				WHERE org_id = $1 AND scope_id = $2 AND entry_type = $3 AND key = $4
+				  AND env_type_id IS NOT DISTINCT FROM $5
+			), 0) + 1,
+			$8
+		WHERE EXISTS (
+			SELECT 1 FROM vault_entries
+			WHERE org_id = $1 AND scope_id = $2 AND entry_type = $3 AND key = $4
+			  AND env_type_id IS NOT DISTINCT FROM $5
+			  AND version = $9
+			  AND destroyed = FALSE AND deleted_at IS NULL
+		)
+		AND NOT EXISTS (
+			SELECT 1 FROM vault_entries
+			WHERE org_id = $1 AND scope_id = $2 AND entry_type = $3 AND key = $4
+			  AND env_type_id IS NOT DISTINCT FROM $5
+			  AND destroyed = FALSE AND deleted_at IS NULL
+			  AND version > $9
+		)
+		RETURNING version`,
+		source.OrgID, source.ScopeID, source.EntryType, source.Key, source.EnvTypeID,
+		migrated.EncryptedValue, keyVersionID, createdBy, source.Version,
+	).Scan(&newVersion)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return ErrVaultSourceNotCurrent
+		}
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrVaultSourceNotCurrent
+		}
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // GetLatestVaultEntry returns the latest non-deleted, non-destroyed version of a vault entry.
@@ -823,22 +1005,29 @@ func (s *PostgresStore) GetVaultEntryVersion(ctx context.Context, orgID, scopeID
 }
 
 // GetNextVaultVersion returns the next version number for a vault entry.
+// The advisory lock matches WriteVaultEntry and CommitMigratedVaultEntry.
 func (s *PostgresStore) GetNextVaultVersion(ctx context.Context, orgID, scopeID, entryType, key string, envTypeID *string) (int, error) {
-	var maxVersion *int
-	var err error
-	if envTypeID != nil {
-		err = s.pool.QueryRow(ctx,
-			`SELECT MAX(version) FROM vault_entries
-			 WHERE org_id = $1 AND scope_id = $2 AND entry_type = $3 AND key = $4 AND env_type_id = $5`,
-			orgID, scopeID, entryType, key, *envTypeID).Scan(&maxVersion)
-	} else {
-		err = s.pool.QueryRow(ctx,
-			`SELECT MAX(version) FROM vault_entries
-			 WHERE org_id = $1 AND scope_id = $2 AND entry_type = $3 AND key = $4 AND env_type_id IS NULL`,
-			orgID, scopeID, entryType, key).Scan(&maxVersion)
-	}
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return 1, nil
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockVaultKey(ctx, tx, orgID, scopeID, entryType, key, envTypeID); err != nil {
+		return 0, err
+	}
+
+	var maxVersion *int
+	err = tx.QueryRow(ctx,
+		`SELECT MAX(version) FROM vault_entries
+		 WHERE org_id = $1 AND scope_id = $2 AND entry_type = $3 AND key = $4
+		   AND env_type_id IS NOT DISTINCT FROM $5`,
+		orgID, scopeID, entryType, key, envTypeID).Scan(&maxVersion)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
 	}
 	if maxVersion == nil {
 		return 1, nil
@@ -866,7 +1055,9 @@ func (s *PostgresStore) SoftDeleteVaultEntry(ctx context.Context, orgID, scopeID
 }
 
 // DestroyVaultEntry permanently deletes vault entry versions.
-// If version is 0, destroys all versions.
+// If version is 0, destroys all versions. When envTypeID is omitted, a
+// version-specific destroy also destroys rows recorded in
+// vault_entry_dedup_map as reassigned from that original version.
 func (s *PostgresStore) DestroyVaultEntry(ctx context.Context, orgID, scopeID, entryType, key string, envTypeID *string, version int) (int, error) {
 	var result int64
 	var err error
@@ -901,13 +1092,32 @@ func (s *PostgresStore) DestroyVaultEntry(ctx context.Context, orgID, scopeID, e
 			result = tag.RowsAffected()
 			err = e
 		} else {
-			tag, e := s.pool.Exec(ctx,
+			tx, e := s.pool.Begin(ctx)
+			if e != nil {
+				return 0, e
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			tag, e := tx.Exec(ctx,
 				`UPDATE vault_entries SET destroyed = TRUE, encrypted_value = '\x00'
-				 WHERE org_id = $1 AND scope_id = $2 AND entry_type = $3 AND key = $4 AND env_type_id IS NULL AND version = $5
-				   AND destroyed = FALSE`,
+				 WHERE org_id = $1 AND scope_id = $2 AND entry_type = $3 AND key = $4
+				   AND env_type_id IS NULL AND destroyed = FALSE
+				   AND (
+				     version = $5
+				     OR version IN (
+				       SELECT reassigned_version FROM vault_entry_dedup_map
+				       WHERE org_id = $1 AND scope_id = $2 AND entry_type = $3 AND key = $4
+				         AND original_version = $5
+				     )
+				   )`,
 				orgID, scopeID, entryType, key, version)
 			result = tag.RowsAffected()
 			err = e
+			if err != nil {
+				return 0, err
+			}
+			if err = tx.Commit(ctx); err != nil {
+				return 0, err
+			}
 		}
 	}
 
@@ -1051,6 +1261,56 @@ func (s *PostgresStore) RevokeOrgCAWrap(ctx context.Context, orgID, memberID str
 		 WHERE org_id = $1 AND member_id = $2 AND revoked_at IS NULL`,
 		orgID, memberID)
 	return err
+}
+
+func (s *PostgresStore) GetOrgWrapKey(ctx context.Context, orgID string) (*keys.OrgWrapKeyRecord, error) {
+	row := s.pool.QueryRow(ctx,
+		`SELECT org_id, suite, public_key, encrypted_private_key, created_at
+		 FROM org_wrap_keys WHERE org_id = $1`, orgID)
+	var rec keys.OrgWrapKeyRecord
+	var suite int16
+	err := row.Scan(&rec.OrgID, &suite, &rec.PublicKey, &rec.EncryptedPrivateKey, &rec.CreatedAt)
+	if err == pgx.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	rec.Suite = uint16(suite)
+	return &rec, nil
+}
+
+func (s *PostgresStore) InsertOrgWrapKey(ctx context.Context, rec *keys.OrgWrapKeyRecord) error {
+	_, err := s.pool.Exec(ctx,
+		`INSERT INTO org_wrap_keys (org_id, suite, public_key, encrypted_private_key, created_at)
+		 VALUES ($1, $2, $3, $4, $5)`,
+		rec.OrgID, int16(rec.Suite), rec.PublicKey, rec.EncryptedPrivateKey, rec.CreatedAt)
+	return err
+}
+
+func (s *PostgresStore) ListLatestVaultEntries(ctx context.Context) ([]*VaultEntry, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT DISTINCT ON (org_id, scope_id, entry_type, key, env_type_id)
+			id, org_id, scope_id, entry_type, key, env_type_id, encrypted_value,
+			key_version_id, version, created_at, deleted_at, destroyed, created_by
+		FROM vault_entries
+		WHERE destroyed = FALSE AND deleted_at IS NULL
+		ORDER BY org_id, scope_id, entry_type, key, env_type_id, version DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*VaultEntry
+	for rows.Next() {
+		var e VaultEntry
+		if err := rows.Scan(&e.ID, &e.OrgID, &e.ScopeID, &e.EntryType, &e.Key, &e.EnvTypeID,
+			&e.EncryptedValue, &e.KeyVersionID, &e.Version, &e.CreatedAt, &e.DeletedAt,
+			&e.Destroyed, &e.CreatedBy); err != nil {
+			return nil, err
+		}
+		out = append(out, &e)
+	}
+	return out, rows.Err()
 }
 
 // --- OrgSecurityPolicy interface implementation ---

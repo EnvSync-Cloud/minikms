@@ -172,11 +172,12 @@ func jwkThumb(t *testing.T, key *ecdsa.PrivateKey) string {
 }
 
 func jwkXY(key *ecdsa.PrivateKey) (string, string) {
-	x := make([]byte, 32)
-	y := make([]byte, 32)
-	key.X.FillBytes(x)
-	key.Y.FillBytes(y)
-	return base64.RawURLEncoding.EncodeToString(x), base64.RawURLEncoding.EncodeToString(y)
+	raw, err := key.PublicKey.Bytes()
+	if err != nil {
+		panic(err)
+	}
+	n := (len(raw) - 1) / 2
+	return base64.RawURLEncoding.EncodeToString(raw[1 : 1+n]), base64.RawURLEncoding.EncodeToString(raw[1+n:])
 }
 
 func flip(tail string) string {

@@ -169,6 +169,7 @@ func userDataMethod(fullMethod string) bool {
 		pb.KMSService_Decrypt_FullMethodName,
 		pb.KMSService_BatchEncrypt_FullMethodName,
 		pb.KMSService_BatchDecrypt_FullMethodName,
+		pb.KMSService_ReEncrypt_FullMethodName,
 		pb.VaultService_Read_FullMethodName,
 		pb.VaultService_ReadVersion_FullMethodName,
 		pb.VaultService_List_FullMethodName,
@@ -208,6 +209,7 @@ func htmAllows(htm, fullMethod string) bool {
 		return read
 	case pb.KMSService_Encrypt_FullMethodName,
 		pb.KMSService_BatchEncrypt_FullMethodName,
+		pb.KMSService_ReEncrypt_FullMethodName,
 		pb.VaultService_Write_FullMethodName:
 		return write
 	case pb.VaultService_Delete_FullMethodName,

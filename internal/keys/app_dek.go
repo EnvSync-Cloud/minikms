@@ -65,6 +65,14 @@ func NewAppDEKManager(orgKeyMgr *OrgKeyManager, store DEKStore, maxEncryptions i
 	}
 }
 
+// OrgKeyManager returns the organization key manager used to derive org keys.
+func (m *AppDEKManager) OrgKeyManager() *OrgKeyManager {
+	if m == nil {
+		return nil
+	}
+	return m.orgKeyMgr
+}
+
 // GetOrCreateDEK returns the active DEK for an app, creating one if none exists.
 // The returned key is the plaintext DEK — callers must handle it securely.
 func (m *AppDEKManager) GetOrCreateDEK(ctx context.Context, orgID, appID string) ([]byte, string, error) {

@@ -116,7 +116,7 @@ func parseFlags(args []string, stderr io.Writer) (dryRun bool, confirm bool, new
 			"Check A: dry-run with the old key as MINIKMS_ROOT_KEY_FILE and a valid, distinct trial key "+
 			"(a freshly generated 32-byte hex key in a mode-0600 file, different from both the old and new keys) as --new-key-file. "+
 			"Check B: dry-run with the new key as MINIKMS_ROOT_KEY_FILE and the same valid, distinct trial key as --new-key-file. "+
-			"A check is conclusive only if it exits 0, reports zero failures, and scanned at least one in-scope row (key_versions + certificates scanned > 0, printed as total scanned). "+
+			"A check is conclusive only if it exits 0, reports zero failures, and scanned at least one in-scope row (key_versions + certificates + org_wrap_keys + org_bootstrap_grants scanned > 0, printed as total scanned). "+
 			"Unset MINIKMS_ROOT_KEY before either check when the key is passed in MINIKMS_ROOT_KEY_FILE. "+
 			"Check A alone is not proof the commit did not land while the server can still finish it. "+
 			"Repeat both checks only after that database session is gone. "+

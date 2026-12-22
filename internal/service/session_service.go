@@ -494,7 +494,7 @@ func (s *SessionService) sealBootstrapSession(orgID, token string) ([]byte, erro
 		return nil, internalError("failed to derive organization key", err)
 	}
 	defer crypto.ZeroizeBytes(orgKey)
-	sealed, err := crypto.Encrypt(orgKey, []byte(token), []byte("bootstrap-session:"+orgID))
+	sealed, err := crypto.Encrypt(orgKey, []byte(token), keys.BootstrapSessionAAD(orgID))
 	if err != nil {
 		return nil, internalError("failed to seal bootstrap session", err)
 	}
@@ -510,7 +510,7 @@ func (s *SessionService) openBootstrapSession(orgID string, sealed []byte) (stri
 		return "", internalError("failed to derive organization key", err)
 	}
 	defer crypto.ZeroizeBytes(orgKey)
-	plain, err := crypto.Decrypt(orgKey, sealed, []byte("bootstrap-session:"+orgID))
+	plain, err := crypto.Decrypt(orgKey, sealed, keys.BootstrapSessionAAD(orgID))
 	if err != nil {
 		return "", internalError("failed to open bootstrap session", err)
 	}

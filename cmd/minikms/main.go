@@ -52,10 +52,11 @@ func loadMTLSServerCreds(cfg *config.Config) (credentials.TransportCredentials, 
 		return nil, fmt.Errorf("parse client CA")
 	}
 	return credentials.NewTLS(&tls.Config{
-		Certificates: []tls.Certificate{cert},
-		ClientCAs:    pool,
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-		MinVersion:   tls.VersionTLS13,
+		Certificates:     []tls.Certificate{cert},
+		ClientCAs:        pool,
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: crypto.ClassicalCurvePreferences(),
 	}), nil
 }
 
@@ -68,6 +69,9 @@ func main() {
 		log.Fatalf("Failed to load config: %v", err)
 	}
 	if err := cfg.ValidateDPoP(); err != nil {
+		log.Fatalf("Failed to load config: %v", err)
+	}
+	if err := cfg.ValidateHybridKEM(); err != nil {
 		log.Fatalf("Failed to load config: %v", err)
 	}
 	if !cfg.TLSEnabled && !cfg.MayServePlaintext() {
@@ -158,6 +162,8 @@ func main() {
 
 	// Initialize Org CA wrap manager
 	orgCAWrapMgr := keys.NewOrgCAWrapManager(pgStore)
+	orgCAWrapMgr.SetHybridKEM(cfg.HybridWritesEnabled())
+	wrapKeyMgr := keys.NewOrgWrapKeyManager(pgStore, orgKeyMgr)
 
 	// Load a stable shared session signing key so JWTs survive restarts and can
 	// be verified by every miniKMS replica.
@@ -199,6 +205,8 @@ func main() {
 		sessionSvc,
 	)
 	vaultSvc.SetOrgKeyManager(orgKeyMgr)
+	vaultSvc.SetWrapKeyManager(wrapKeyMgr)
+	vaultSvc.SetHybridWrites(cfg.HybridWritesEnabled())
 
 	// Create gRPC adapters
 	kmsAdapter := grpcadapter.NewKMSAdapter(kmsSvc, keySvc)

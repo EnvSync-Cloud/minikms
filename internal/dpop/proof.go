@@ -9,7 +9,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"math/big"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -136,11 +135,15 @@ func publicKeyFromJWK(raw any) (*ecdsa.PublicKey, error) {
 	if len(xb) != 32 || len(yb) != 32 {
 		return nil, errors.New("jwk coordinates are not P-256")
 	}
-	return &ecdsa.PublicKey{
-		Curve: elliptic.P256(),
-		X:     new(big.Int).SetBytes(xb),
-		Y:     new(big.Int).SetBytes(yb),
-	}, nil
+	uncompressed := make([]byte, 65)
+	uncompressed[0] = 0x04
+	copy(uncompressed[1:33], xb)
+	copy(uncompressed[33:], yb)
+	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), uncompressed)
+	if err != nil {
+		return nil, fmt.Errorf("jwk public key: %w", err)
+	}
+	return pub, nil
 }
 
 func thumbprintFromJWK(raw any) (string, error) {

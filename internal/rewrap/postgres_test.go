@@ -9,6 +9,12 @@ import (
 	"github.com/envsync-cloud/minikms/internal/escrow"
 )
 
+func TestOrgWrapKeyLockSQL(t *testing.T) {
+	if orgWrapKeyLockSQL != `LOCK TABLE org_wrap_keys IN SHARE ROW EXCLUSIVE MODE` {
+		t.Fatalf("lock SQL = %q", orgWrapKeyLockSQL)
+	}
+}
+
 func TestTxOptions(t *testing.T) {
 	readOnly := txOptions(true)
 	if readOnly.AccessMode != pgx.ReadOnly {
@@ -53,7 +59,24 @@ func TestListSQL(t *testing.T) {
 	if strings.Contains(strings.ToLower(certRead), "status") || strings.Contains(strings.ToLower(certWrite), "status") {
 		t.Fatal("certificate query filters status")
 	}
-	for _, query := range []string{keyRead, keyWrite, certRead, certWrite} {
+	wrapRead := orgWrapKeyListSQL(false)
+	wrapWrite := orgWrapKeyListSQL(true)
+	if strings.Contains(wrapRead, "FOR UPDATE") {
+		t.Fatal("read-only wrap key query locks rows")
+	}
+	if !strings.Contains(wrapWrite, "FOR UPDATE") {
+		t.Fatal("wrap key query missing FOR UPDATE")
+	}
+	grantRead := bootstrapGrantListSQL(false)
+	grantWrite := bootstrapGrantListSQL(true)
+	if strings.Contains(grantRead, "FOR UPDATE") {
+		t.Fatal("read-only bootstrap grant query locks rows")
+	}
+	if !strings.Contains(grantWrite, "FOR UPDATE") {
+		t.Fatal("bootstrap grant query missing FOR UPDATE")
+	}
+
+	for _, query := range []string{keyRead, keyWrite, certRead, certWrite, wrapRead, wrapWrite, grantRead, grantWrite} {
 		for _, table := range []string{"vault_entries", "org_ca_wraps", "key_escrow_shares"} {
 			if strings.Contains(query, table) {
 				t.Fatalf("query references %s", table)
@@ -77,6 +100,15 @@ func TestMutationSQL(t *testing.T) {
 	}
 	if !strings.Contains(updateCertificateSQL, "encrypted_private_key") {
 		t.Fatal("certificate update does not set encrypted_private_key")
+	}
+	if !strings.Contains(updateOrgWrapKeySQL, "encrypted_private_key") {
+		t.Fatal("wrap key update does not set encrypted_private_key")
+	}
+	if strings.Contains(updateOrgWrapKeySQL, "public_key") {
+		t.Fatal("wrap key update rewrites columns other than the ciphertext")
+	}
+	if !strings.Contains(updateBootstrapGrantSQL, "session_token") {
+		t.Fatal("bootstrap grant update does not set session_token")
 	}
 }
 

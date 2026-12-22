@@ -383,8 +383,8 @@ func TestRecoverBootstrapSessionCapsLifetimeAtCertificate(t *testing.T) {
 	if err != nil || exp == nil {
 		t.Fatal(err)
 	}
-	if exp.Time.After(certExpiry) {
-		t.Fatalf("session exp %s is after certificate exp %s", exp.Time, certExpiry)
+	if exp.After(certExpiry) {
+		t.Fatalf("session exp %s is after certificate exp %s", exp, certExpiry)
 	}
 }
 
