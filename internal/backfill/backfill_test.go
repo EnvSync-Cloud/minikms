@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/envsync-cloud/minikms/internal/crypto"
 	"github.com/envsync-cloud/minikms/internal/keys"
@@ -83,20 +84,51 @@ func (s *memBackfillStore) GetOrgCA(_ context.Context, orgID, _ string) (*pkisto
 	return &cp, nil
 }
 
-func (s *memBackfillStore) GetNextVaultVersion(_ context.Context, orgID, scopeID, entryType, key string, envTypeID *string) (int, error) {
+func sameVaultKey(a, b *store.VaultEntry) bool {
+	if a.OrgID != b.OrgID || a.ScopeID != b.ScopeID || a.EntryType != b.EntryType || a.Key != b.Key {
+		return false
+	}
+	return (a.EnvTypeID == nil && b.EnvTypeID == nil) ||
+		(a.EnvTypeID != nil && b.EnvTypeID != nil && *a.EnvTypeID == *b.EnvTypeID)
+}
+
+func (s *memBackfillStore) CommitMigratedVaultEntry(_ context.Context, source, migrated *store.VaultEntry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	max := 0
+	if source == nil || migrated == nil {
+		return fmt.Errorf("source and migrated vault entries are required")
+	}
+	var latestLive *store.VaultEntry
+	maxVersion := 0
 	for _, e := range s.entries {
-		if e.OrgID == orgID && e.ScopeID == scopeID && e.EntryType == entryType && e.Key == key {
-			envMatch := (envTypeID == nil && e.EnvTypeID == nil) ||
-				(envTypeID != nil && e.EnvTypeID != nil && *envTypeID == *e.EnvTypeID)
-			if envMatch && e.Version > max {
-				max = e.Version
-			}
+		if !sameVaultKey(e, source) {
+			continue
+		}
+		if e.Version > maxVersion {
+			maxVersion = e.Version
+		}
+		if e.Destroyed || e.DeletedAt != nil {
+			continue
+		}
+		if latestLive == nil || e.Version > latestLive.Version {
+			latestLive = e
 		}
 	}
-	return max + 1, nil
+	if latestLive == nil || latestLive.Version != source.Version {
+		return store.ErrVaultSourceNotCurrent
+	}
+	cp := *migrated
+	cp.OrgID = source.OrgID
+	cp.ScopeID = source.ScopeID
+	cp.EntryType = source.EntryType
+	cp.Key = source.Key
+	cp.EnvTypeID = source.EnvTypeID
+	if cp.KeyVersionID == "" {
+		cp.KeyVersionID = source.KeyVersionID
+	}
+	cp.Version = maxVersion + 1
+	s.entries[entryID(&cp)] = &cp
+	return nil
 }
 
 type memWrapStore struct {
@@ -243,5 +275,144 @@ func TestBackfillMigratesLatestECIESAndSkipsMKHW(t *testing.T) {
 	}
 	if string(got) != "legacy-secret" {
 		t.Fatalf("plaintext = %q", got)
+	}
+}
+
+type commitHookStore struct {
+	*memBackfillStore
+	beforeCommit func()
+}
+
+func (s *commitHookStore) CommitMigratedVaultEntry(ctx context.Context, source, migrated *store.VaultEntry) error {
+	if s.beforeCommit != nil {
+		s.beforeCommit()
+		s.beforeCommit = nil
+	}
+	return s.memBackfillStore.CommitMigratedVaultEntry(ctx, source, migrated)
+}
+
+func TestBackfillSkipsWhenNewerWriteLandsBeforeCommit(t *testing.T) {
+	fx := setupLegacyBackfill(t)
+	newer := []byte("newer-live-value-not-migrated")
+	hooked := &commitHookStore{memBackfillStore: fx.st}
+	hooked.beforeCommit = func() {
+		if err := fx.st.WriteVaultEntry(context.Background(), &store.VaultEntry{
+			OrgID: fx.orgID, ScopeID: fx.scopeID, EntryType: "env", Key: "LEGACY",
+			EncryptedValue: newer, KeyVersionID: fx.kvID, Version: 2,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var buf bytes.Buffer
+	if err := NewRunner(hooked, fx.dekMgr, fx.wrapMgr).Run(fx.ctx, Options{DryRun: false, Confirm: true}, true, &buf); err != nil {
+		t.Fatal(err)
+	}
+	if buf.String() != "mode=commit scanned=1 migrated=0 skipped=1 failed=0\n" {
+		t.Fatalf("report = %q", buf.String())
+	}
+
+	var latest *store.VaultEntry
+	for _, e := range fx.st.entries {
+		if e.Key == "LEGACY" && (latest == nil || e.Version > latest.Version) {
+			latest = e
+		}
+	}
+	if latest == nil || latest.Version != 2 || string(latest.EncryptedValue) != string(newer) {
+		t.Fatalf("newer value was not preserved: %+v", latest)
+	}
+}
+
+func TestBackfillSkipsWhenSourceDeletedBeforeCommit(t *testing.T) {
+	fx := setupLegacyBackfill(t)
+	hooked := &commitHookStore{memBackfillStore: fx.st}
+	hooked.beforeCommit = func() {
+		now := time.Now()
+		for _, e := range fx.st.entries {
+			if e.Key == "LEGACY" {
+				e.DeletedAt = &now
+			}
+		}
+	}
+
+	var buf bytes.Buffer
+	if err := NewRunner(hooked, fx.dekMgr, fx.wrapMgr).Run(fx.ctx, Options{DryRun: false, Confirm: true}, true, &buf); err != nil {
+		t.Fatal(err)
+	}
+	if buf.String() != "mode=commit scanned=1 migrated=0 skipped=1 failed=0\n" {
+		t.Fatalf("report = %q", buf.String())
+	}
+	for _, e := range fx.st.entries {
+		if e.Key == "LEGACY" && e.DeletedAt == nil {
+			t.Fatalf("deleted source was recreated as version %d", e.Version)
+		}
+	}
+}
+
+type backfillFixture struct {
+	ctx     context.Context
+	st      *memBackfillStore
+	dekMgr  *keys.AppDEKManager
+	wrapMgr *keys.OrgWrapKeyManager
+	kvID    string
+	orgID   string
+	scopeID string
+}
+
+func setupLegacyBackfill(t *testing.T) *backfillFixture {
+	t.Helper()
+	_, orgKeyMgr, dekMgr, _, _, _, err := testutil.SetupTestKMSStack(testutil.TestRootKeyHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	orgID := "org-bf-race"
+	scopeID := "scope-bf-race"
+
+	orgCA, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyBytes := crypto.MarshalECPrivateKey(orgCA)
+	t.Cleanup(func() { crypto.ZeroizeBytes(keyBytes) })
+	sealedCA, err := dekMgr.EncryptOrgScoped(orgID, keyBytes, []byte("org-ca-key:"+orgID+":ca1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dek, keyVersionID, err := dekMgr.GetOrCreateDEK(ctx, orgID, scopeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer crypto.ZeroizeBytes(dek)
+
+	ecies, err := crypto.ECIESEncrypt(&orgCA.PublicKey, []byte("legacy-secret"), "envsync-ecies-v1", orgID, []byte(orgID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyKMS, err := crypto.Encrypt(dek, ecies, []byte("env:"+orgID+":"+scopeID+":LEGACY"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st := newMemBackfillStore()
+	st.orgCAs[orgID] = &pkistore.CertRecord{
+		SerialNumber:        "ca1",
+		OrgID:               orgID,
+		EncryptedPrivateKey: sealedCA,
+	}
+	st.entries["legacy-v1"] = &store.VaultEntry{
+		OrgID: orgID, ScopeID: scopeID, EntryType: "env", Key: "LEGACY",
+		EncryptedValue: legacyKMS, KeyVersionID: keyVersionID, Version: 1,
+	}
+
+	return &backfillFixture{
+		ctx:     ctx,
+		st:      st,
+		dekMgr:  dekMgr,
+		wrapMgr: keys.NewOrgWrapKeyManager(&memWrapStore{rows: map[string]*keys.OrgWrapKeyRecord{}}, orgKeyMgr),
+		kvID:    keyVersionID,
+		orgID:   orgID,
+		scopeID: scopeID,
 	}
 }

@@ -81,17 +81,8 @@ func (s *KMSService) Encrypt(ctx context.Context, req *EncryptRequest) (*Encrypt
 		return nil, internalError("failed to track encryption", err)
 	}
 
-	// Auto-rotate if needed. Audit after the RPC returns, so detach from ctx.
 	if status == crypto.KeyStatusRotatePending {
-		tenantID := principal.TenantID
-		actorID := principal.ActorID
-		scopeID := req.ScopeID
-		versionID := keyVersionID
-		go func() {
-			_ = s.auditLogger.Log(context.Background(), tenantID,
-				"key_rotation_pending", actorID,
-				fmt.Sprintf("Key %s approaching max encryptions for scope %s", versionID, scopeID), "")
-		}()
+		s.emitRotationPending(principal.TenantID, principal.ActorID, req.ScopeID, keyVersionID)
 	}
 
 	return &EncryptResponse{
@@ -386,8 +377,12 @@ func (s *KMSService) ReEncrypt(ctx context.Context, req *ReEncryptRequest) (*ReE
 		return nil, internalError("encryption failed", err)
 	}
 
-	if _, err := s.dekManager.IncrementAndCheckRotation(ctx, destID); err != nil {
+	status, err := s.dekManager.IncrementAndCheckRotation(ctx, destID)
+	if err != nil {
 		return nil, internalError("failed to track encryption", err)
+	}
+	if status == crypto.KeyStatusRotatePending {
+		s.emitRotationPending(principal.TenantID, principal.ActorID, req.ScopeID, destID)
 	}
 
 	_ = s.auditLogger.Log(ctx, principal.TenantID, "reencrypt", principal.ActorID,
@@ -397,6 +392,14 @@ func (s *KMSService) ReEncrypt(ctx context.Context, req *ReEncryptRequest) (*ReE
 		Ciphertext:   base64.StdEncoding.EncodeToString(sealed),
 		KeyVersionID: destID,
 	}, nil
+}
+
+func (s *KMSService) emitRotationPending(tenantID, actorID, scopeID, versionID string) {
+	go func() {
+		_ = s.auditLogger.Log(context.Background(), tenantID,
+			"key_rotation_pending", actorID,
+			fmt.Sprintf("Key %s approaching max encryptions for scope %s", versionID, scopeID), "")
+	}()
 }
 
 func classifyKeyVersionError(err error) error {

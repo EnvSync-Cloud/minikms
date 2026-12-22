@@ -71,7 +71,7 @@ func execute(args []string, stdout, stderr io.Writer) error {
 func parseFlags(args []string, stderr io.Writer) (dryRun bool, confirm bool, err error) {
 	fs := flag.NewFlagSet("minikms-backfill", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	dry := fs.Bool("dry-run", true, "decrypt and trial-encrypt without writing (default true; set --dry-run=false with --confirm to commit)")
+	dry := fs.Bool("dry-run", true, "decrypt-only validation without writing (default true; set --dry-run=false with --confirm to commit)")
 	ok := fs.Bool("confirm", false, "required with --dry-run=false to commit the backfill")
 	fs.Usage = func() {
 		out := fs.Output()

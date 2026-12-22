@@ -76,4 +76,11 @@ func TestFixtureServiceReadDeniedInEnforce(t *testing.T) {
 	if status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("encrypt code = %s", status.Code(err))
 	}
+	_, err = link.authUnary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: pb.KMSService_ReEncrypt_FullMethodName}, func(context.Context, any) (any, error) {
+		t.Fatal("service principal re-encrypted user data in enforce")
+		return nil, nil
+	})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("reencrypt code = %s", status.Code(err))
+	}
 }

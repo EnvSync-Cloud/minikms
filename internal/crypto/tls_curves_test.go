@@ -21,4 +21,8 @@ func TestClassicalCurvePreferences(t *testing.T) {
 			t.Fatalf("allow-list contains hybrid group %v", hybrid)
 		}
 	}
+	const curveP224 tls.CurveID = 22 // secp224r1
+	if slices.Contains(got, curveP224) {
+		t.Fatal("allow-list contains weak curve P-224")
+	}
 }

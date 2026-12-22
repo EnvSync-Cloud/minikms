@@ -19,6 +19,20 @@ func TestParseFlagsDefaults(t *testing.T) {
 	}
 }
 
+func TestParseFlagsDryRunHelp(t *testing.T) {
+	var stderr bytes.Buffer
+	_, _, err := parseFlags([]string{"-h"}, &stderr)
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("err=%v", err)
+	}
+	if !bytes.Contains(stderr.Bytes(), []byte("decrypt-only")) {
+		t.Fatalf("help=%q", stderr.String())
+	}
+	if bytes.Contains(stderr.Bytes(), []byte("trial-encrypt")) {
+		t.Fatal("help still describes trial encryption")
+	}
+}
+
 func TestHandleExitCodes(t *testing.T) {
 	var stderr bytes.Buffer
 	if code := handle(nil, &stderr); code != 0 || stderr.Len() != 0 {

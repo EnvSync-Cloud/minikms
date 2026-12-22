@@ -118,12 +118,7 @@ func (m *OrgCAWrapManager) UnwrapOrgCA(
 		return nil, fmt.Errorf("%w for member %s", ErrOrgCAWrapRevoked, memberID)
 	}
 
-	var orgCAPrivBytes []byte
-	if crypto.IsMemberHybridWrap(wrap.WrappedKey) {
-		orgCAPrivBytes, err = crypto.UnwrapKeyForMemberHybrid(memberPrivKey, orgID, wrap.EphemeralPub, wrap.WrappedKey)
-	} else {
-		orgCAPrivBytes, err = crypto.UnwrapKeyForMember(memberPrivKey, wrap.EphemeralPub, wrap.WrappedKey)
-	}
+	orgCAPrivBytes, err := crypto.UnwrapMemberWrap(memberPrivKey, orgID, wrap.EphemeralPub, wrap.WrappedKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to unwrap Org CA key: %w", err)
 	}

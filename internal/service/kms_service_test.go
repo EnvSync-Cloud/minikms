@@ -7,7 +7,9 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/envsync-cloud/minikms/internal/audit"
 	"github.com/envsync-cloud/minikms/internal/authn"
 	"github.com/envsync-cloud/minikms/internal/keys"
 	"github.com/envsync-cloud/minikms/internal/testutil"
@@ -142,6 +144,83 @@ func TestKMSService_ReEncrypt(t *testing.T) {
 		KeyVersionID: re.KeyVersionID,
 	}); err == nil {
 		t.Fatal("target ciphertext opened with source AAD")
+	}
+}
+
+func TestKMSService_ReEncryptRotationPending(t *testing.T) {
+	holder := keys.NewRootKeyHolder()
+	if err := holder.Load(testutil.TestRootKeyHex); err != nil {
+		t.Fatal(err)
+	}
+	orgKeyMgr := keys.NewOrgKeyManager(holder)
+	dekStore := testutil.NewMockDEKStore()
+	dekMgr := keys.NewAppDEKManager(orgKeyMgr, dekStore, 10)
+	auditStore := testutil.NewMockAuditStore()
+	svc := NewKMSService(dekMgr, audit.NewAuditLogger(auditStore))
+	ctx := ctxForTenant("org-re-rot")
+
+	enc, err := svc.Encrypt(ctx, &EncryptRequest{
+		TenantID: "org-re-rot", ScopeID: "app-re-rot",
+		Plaintext: []byte("rotate-me"), AAD: "src",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 7 {
+		if _, err := svc.Encrypt(ctx, &EncryptRequest{
+			TenantID: "org-re-rot", ScopeID: "app-re-rot",
+			Plaintext: []byte("pad"), AAD: "src",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	re, err := svc.ReEncrypt(ctx, &ReEncryptRequest{
+		TenantID: "org-re-rot", ScopeID: "app-re-rot",
+		Ciphertext: enc.Ciphertext, SourceAAD: "src",
+		TargetAAD: "dst", SourceKeyVersionID: enc.KeyVersionID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.Decrypt(ctx, &DecryptRequest{
+		TenantID: "org-re-rot", ScopeID: "app-re-rot",
+		Ciphertext: re.Ciphertext, AAD: "dst",
+		KeyVersionID: re.KeyVersionID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got.Plaintext, []byte("rotate-me")) {
+		t.Fatalf("plaintext = %q", got.Plaintext)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	foundPending := false
+	foundReencrypt := false
+	for time.Now().Before(deadline) {
+		entries, err := auditStore.GetEntries(ctx, "org-re-rot", 20, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if entry.Action == "key_rotation_pending" {
+				foundPending = true
+			}
+			if entry.Action == "reencrypt" {
+				foundReencrypt = true
+			}
+		}
+		if foundPending && foundReencrypt {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !foundReencrypt {
+		t.Fatal("missing reencrypt audit event")
+	}
+	if !foundPending {
+		t.Fatal("missing key_rotation_pending audit event")
 	}
 }
 

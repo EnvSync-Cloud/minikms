@@ -463,3 +463,30 @@ func TestOrgCAWrap_HybridAndLegacy(t *testing.T) {
 		t.Fatal("legacy unwrap under hybrid manager mismatch")
 	}
 }
+
+func TestUnwrapOrgCA_TamperedMKHMPrefixIsRejected(t *testing.T) {
+	store := newTestOrgCAWrapStore()
+	mgr := NewOrgCAWrapManager(store)
+	ctx := context.Background()
+	orgCAKey := generateTestKey(t, elliptic.P384())
+	memberKey := generateTestKey(t, elliptic.P256())
+	if err := mgr.WrapOrgCAForMember(ctx, "org-t", "mem-t", "s-t", &memberKey.PublicKey, orgCAKey); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := store.GetOrgCAWrap(ctx, "org-t", "mem-t")
+	if err != nil || rec == nil {
+		t.Fatal(err)
+	}
+	tampered := append([]byte(nil), rec.WrappedKey...)
+	if len(tampered) < 4 {
+		t.Fatal("wrap too short")
+	}
+	copy(tampered[:4], []byte("MKHM"))
+	rec.WrappedKey = tampered
+	if err := store.StoreOrgCAWrap(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.UnwrapOrgCA(ctx, "org-t", "mem-t", memberKey); err == nil {
+		t.Fatal("tampered MKHM-prefixed wrap unwrapped")
+	}
+}

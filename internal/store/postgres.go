@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/envsync-cloud/minikms/internal/audit"
@@ -37,6 +38,10 @@ type VaultEntry struct {
 	Destroyed      bool
 	CreatedBy      *string
 }
+
+// ErrVaultSourceNotCurrent is returned when a migrated vault insert finds the
+// captured source version is no longer the latest live row.
+var ErrVaultSourceNotCurrent = errors.New("vault source is no longer the latest live version")
 
 // VaultListItem represents a summary entry for vault listing.
 type VaultListItem struct {
@@ -756,6 +761,112 @@ func (s *PostgresStore) WriteVaultEntry(ctx context.Context, entry *VaultEntry) 
 		entry.OrgID, entry.ScopeID, entry.EntryType, entry.Key, entry.EnvTypeID,
 		entry.EncryptedValue, entry.KeyVersionID, entry.Version, entry.CreatedBy)
 	return err
+}
+
+// CommitMigratedVaultEntry inserts a rewritten vault version only when source
+// is still the latest live row. Version allocation and the live-status check
+// run in one transaction under an advisory lock.
+func (s *PostgresStore) CommitMigratedVaultEntry(ctx context.Context, source, migrated *VaultEntry) error {
+	if source == nil || migrated == nil {
+		return fmt.Errorf("source and migrated vault entries are required")
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	envKey := ""
+	if source.EnvTypeID != nil {
+		envKey = *source.EnvTypeID
+	}
+	if _, err := tx.Exec(ctx,
+		`SELECT pg_advisory_xact_lock(hashtextextended('minikms:vault:' || $1 || ':' || $2 || ':' || $3 || ':' || $4 || ':' || $5, 0))`,
+		source.OrgID, source.ScopeID, source.EntryType, source.Key, envKey); err != nil {
+		return err
+	}
+
+	rows, err := tx.Query(ctx, `
+		SELECT version, deleted_at, destroyed
+		FROM vault_entries
+		WHERE org_id = $1 AND scope_id = $2 AND entry_type = $3 AND key = $4
+		  AND env_type_id IS NOT DISTINCT FROM $5
+		FOR UPDATE`,
+		source.OrgID, source.ScopeID, source.EntryType, source.Key, source.EnvTypeID)
+	if err != nil {
+		return err
+	}
+	foundSourceLive := false
+	for rows.Next() {
+		var version int
+		var deletedAt *time.Time
+		var destroyed bool
+		if err := rows.Scan(&version, &deletedAt, &destroyed); err != nil {
+			rows.Close()
+			return err
+		}
+		if version == source.Version && deletedAt == nil && !destroyed {
+			foundSourceLive = true
+		}
+	}
+	closeErr := rows.Err()
+	rows.Close()
+	if closeErr != nil {
+		return closeErr
+	}
+	if !foundSourceLive {
+		return ErrVaultSourceNotCurrent
+	}
+
+	keyVersionID := migrated.KeyVersionID
+	if keyVersionID == "" {
+		keyVersionID = source.KeyVersionID
+	}
+	createdBy := migrated.CreatedBy
+
+	var newVersion int
+	err = tx.QueryRow(ctx, `
+		INSERT INTO vault_entries (
+			org_id, scope_id, entry_type, key, env_type_id,
+			encrypted_value, key_version_id, version, created_by
+		)
+		SELECT $1, $2, $3, $4, $5, $6, $7,
+			COALESCE((
+				SELECT MAX(version) FROM vault_entries
+				WHERE org_id = $1 AND scope_id = $2 AND entry_type = $3 AND key = $4
+				  AND env_type_id IS NOT DISTINCT FROM $5
+			), 0) + 1,
+			$8
+		WHERE EXISTS (
+			SELECT 1 FROM vault_entries
+			WHERE org_id = $1 AND scope_id = $2 AND entry_type = $3 AND key = $4
+			  AND env_type_id IS NOT DISTINCT FROM $5
+			  AND version = $9
+			  AND destroyed = FALSE AND deleted_at IS NULL
+		)
+		AND NOT EXISTS (
+			SELECT 1 FROM vault_entries
+			WHERE org_id = $1 AND scope_id = $2 AND entry_type = $3 AND key = $4
+			  AND env_type_id IS NOT DISTINCT FROM $5
+			  AND destroyed = FALSE AND deleted_at IS NULL
+			  AND version > $9
+		)
+		RETURNING version`,
+		source.OrgID, source.ScopeID, source.EntryType, source.Key, source.EnvTypeID,
+		migrated.EncryptedValue, keyVersionID, createdBy, source.Version,
+	).Scan(&newVersion)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return ErrVaultSourceNotCurrent
+		}
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrVaultSourceNotCurrent
+		}
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // GetLatestVaultEntry returns the latest non-deleted, non-destroyed version of a vault entry.

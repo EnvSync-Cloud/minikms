@@ -8,8 +8,8 @@ import (
 )
 
 const (
-	memberHybridMagic     = "MKHM"
-	memberHybridVersion   = 1
+	memberHybridMagic      = "MKHM"
+	memberHybridVersion    = 1
 	memberHybridHeaderSize = 4 + 1 + 2 + 4 + 4
 )
 
@@ -48,6 +48,25 @@ func WrapKeyForMemberHybrid(memberPub *ecdsa.PublicKey, orgID string, orgCAPriv 
 	copy(out[15:], mkhw)
 	copy(out[15+len(mkhw):], skWrap)
 	return ephPub, out, nil
+}
+
+// UnwrapMemberWrap opens a hybrid MKHM wrap, or a legacy ECDH wrap when the
+// stored GCM nonce collides with the MKHM magic. Authenticated legacy decoding
+// is accepted only after hybrid decoding fails; if both fail the hybrid error
+// is returned.
+func UnwrapMemberWrap(memberPriv *ecdsa.PrivateKey, orgID string, ephemeralPub, wrapped []byte) ([]byte, error) {
+	if !IsMemberHybridWrap(wrapped) {
+		return UnwrapKeyForMember(memberPriv, ephemeralPub, wrapped)
+	}
+	plain, err := UnwrapKeyForMemberHybrid(memberPriv, orgID, ephemeralPub, wrapped)
+	if err == nil {
+		return plain, nil
+	}
+	legacy, legacyErr := UnwrapKeyForMember(memberPriv, ephemeralPub, wrapped)
+	if legacyErr == nil {
+		return legacy, nil
+	}
+	return nil, err
 }
 
 // UnwrapKeyForMemberHybrid opens a hybrid member wrap produced by WrapKeyForMemberHybrid.

@@ -43,9 +43,8 @@ func (r Report) String() string {
 // Store is the vault and org-CA surface used by a backfill.
 type Store interface {
 	ListLatestVaultEntries(ctx context.Context) ([]*store.VaultEntry, error)
-	WriteVaultEntry(ctx context.Context, entry *store.VaultEntry) error
 	GetOrgCA(ctx context.Context, orgID, envID string) (*pkistore.CertRecord, error)
-	GetNextVaultVersion(ctx context.Context, orgID, scopeID, entryType, key string, envTypeID *string) (int, error)
+	CommitMigratedVaultEntry(ctx context.Context, source, migrated *store.VaultEntry) error
 }
 
 // Runner rewrites latest classical vault layer-2 blobs to MKHW.
@@ -97,7 +96,7 @@ func (r *Runner) Run(ctx context.Context, opts Options, hybridWrites bool, out i
 	for _, entry := range entries {
 		rep.Scanned++
 		if err := r.migrateOne(ctx, entry, opts.DryRun); err != nil {
-			if errors.Is(err, errAlreadyHybrid) {
+			if errors.Is(err, errAlreadyHybrid) || errors.Is(err, store.ErrVaultSourceNotCurrent) {
 				rep.Skipped++
 				continue
 			}
@@ -155,20 +154,10 @@ func (r *Runner) migrateOne(ctx context.Context, entry *store.VaultEntry, dryRun
 	if err != nil {
 		return err
 	}
-	version, err := r.store.GetNextVaultVersion(ctx, entry.OrgID, entry.ScopeID, entry.EntryType, entry.Key, entry.EnvTypeID)
-	if err != nil {
-		return err
-	}
 	actor := createdBy
-	return r.store.WriteVaultEntry(ctx, &store.VaultEntry{
-		OrgID:          entry.OrgID,
-		ScopeID:        entry.ScopeID,
-		EntryType:      entry.EntryType,
-		Key:            entry.Key,
-		EnvTypeID:      entry.EnvTypeID,
+	return r.store.CommitMigratedVaultEntry(ctx, entry, &store.VaultEntry{
 		EncryptedValue: sealed,
 		KeyVersionID:   entry.KeyVersionID,
-		Version:        version,
 		CreatedBy:      &actor,
 	})
 }

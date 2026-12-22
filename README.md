@@ -163,6 +163,10 @@ psql $MINIKMS_DB_URL -f migrations/001_initial_schema.sql
 psql $MINIKMS_DB_URL -f migrations/002_vault_storage.sql
 psql $MINIKMS_DB_URL -f migrations/003_escrow_recovery.sql
 psql $MINIKMS_DB_URL -f migrations/004_multi_replica_ha.sql
+psql $MINIKMS_DB_URL -f migrations/005_leaf_cert_type.sql
+psql $MINIKMS_DB_URL -f migrations/006_env_ca.sql
+psql $MINIKMS_DB_URL -f migrations/007_pending_org_ca.sql
+psql $MINIKMS_DB_URL -f migrations/008_org_bootstrap_grants.sql
 psql $MINIKMS_DB_URL -f migrations/009_org_wrap_keys.sql
 ```
 
