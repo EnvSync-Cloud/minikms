@@ -132,7 +132,7 @@ All configuration is via environment variables:
 | `MINIKMS_HKDF_SALT` | No | `envsync-minikms-v1` | HKDF salt for key derivation |
 | `MINIKMS_TLS_ENABLED` | No | `false` | Enable mTLS for gRPC. Startup refuses to listen when this is false unless `MINIKMS_ALLOW_INSECURE=true` |
 | `MINIKMS_ALLOW_INSECURE` | No | `false` | Local-development opt-in for a plaintext listener. Do not set this in production |
-| `MINIKMS_HYBRID_KEM_MODE` | No | `off` | `on` writes vault layer 2 and member wraps as X-Wing MKHW/MKHM. Reads of hybrid blobs work when this is `off`. Unknown values refuse startup |
+| `MINIKMS_HYBRID_KEM_MODE` | No | `off` | `on` writes vault layer 2 as X-Wing MKHW and member wraps as MKHM. MKHM is a format change plus org AAD; it is not post-quantum confidentiality to the member. Hybrid-on is incompatible with legacy ECDH-only BYOK clients until app-repo AC-8. `ClientSideDecrypt` of MKHM wraps returns FailedPrecondition. Reads of hybrid vault blobs work when this is `off`. Unknown values refuse startup |
 | `MINIKMS_REFLECTION_ENABLED` | No | `false` | Register gRPC server reflection. Off unless set to true |
 | `MINIKMS_TLS_CERT` | Required if TLS | — | TLS certificate file path |
 | `MINIKMS_TLS_KEY` | Required if TLS | — | TLS private key file path |
@@ -145,6 +145,26 @@ verified by every replica.
 Exactly one value or file source must also be configured for the root encryption
 key, Root CA certificate, and Root CA private key. Every replica must receive
 the same material. See the [Kubernetes HA deployment guide](docs/kubernetes-ha-deployment.md).
+
+### Hybrid KEM mode (MKHW / MKHM)
+
+`MINIKMS_HYBRID_KEM_MODE=on` changes two write paths:
+
+- Vault layer 2 is sealed as MKHW to the org X-Wing wrap key. The X-Wing seed
+  is stored under AES-GCM with the org master key. That path is PQ-hybrid
+  confidentiality for vault data held by miniKMS.
+- New member wraps are sealed as MKHM. MKHM is a format plus org AAD: the
+  Org CA is X-Wing-sealed, then the 32-byte X-Wing seed is classically
+  ECDH-wrapped to the member. Breaking that ECDH recovers the seed and then
+  the Org CA. MKHM is not post-quantum confidentiality to the member.
+
+The same flag turns both on. Historical ECIES rows can still be returned to
+BYOK clients, but after hybrid-on, new `AddMember` wraps are MKHM. An
+ECDH-only client cannot unwrap the Org CA, so it cannot read remaining ECIES
+either. Turning the flag back off does not rewrite stored MKHM. Hybrid-on is
+incompatible with current ECDH-only BYOK clients until the app-repo AC-8
+client work. `ClientSideDecrypt` returns `FailedPrecondition` when the member
+wrap is MKHM.
 
 ## Deployment
 
@@ -168,6 +188,7 @@ psql $MINIKMS_DB_URL -f migrations/006_env_ca.sql
 psql $MINIKMS_DB_URL -f migrations/007_pending_org_ca.sql
 psql $MINIKMS_DB_URL -f migrations/008_org_bootstrap_grants.sql
 psql $MINIKMS_DB_URL -f migrations/009_org_wrap_keys.sql
+psql $MINIKMS_DB_URL -f migrations/010_vault_entry_unique_nulls.sql
 ```
 
 This creates the key, token, certificate, revocation, audit, vault, and versioned

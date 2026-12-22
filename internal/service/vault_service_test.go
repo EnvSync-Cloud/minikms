@@ -266,6 +266,7 @@ type vaultTestCtx struct {
 	memberKey    *ecdsa.PrivateKey
 	memberSerial string
 	orgKeyMgr    *keys.OrgKeyManager
+	orgCAWrapMgr *keys.OrgCAWrapManager
 	wrapKeys     *keys.OrgWrapKeyManager
 }
 
@@ -411,6 +412,7 @@ func setupVaultTest(t *testing.T) *vaultTestCtx {
 		memberKey:    memberKey,
 		memberSerial: memberSerial,
 		orgKeyMgr:    orgKeyMgr,
+		orgCAWrapMgr: orgCAWrapMgr,
 		wrapKeys:     wrapKeys,
 	}
 }
@@ -1331,6 +1333,32 @@ func TestVaultRead_MalformedMKHW(t *testing.T) {
 	var de *DomainError
 	if !errors.As(err, &de) || de.Kind != ErrorInvalidArgument {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestVaultRead_ClientSideDecryptMemberHybridRejected(t *testing.T) {
+	tc := setupVaultTest(t)
+	token := createVaultSessionToken(t, tc, []string{"vault:read", "vault:write"})
+	if _, err := tc.vaultSvc.Write(context.Background(), token, &VaultWriteRequest{
+		OrgID: "org-001", ScopeID: "scope-1", EntryType: "env", Key: "ECIES",
+		Value: []byte("x"), CreatedBy: "member-001",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tc.orgCAWrapMgr.SetHybridKEM(true)
+	if err := tc.orgCAWrapMgr.WrapOrgCAForMember(context.Background(), "org-001", "member-001", tc.memberSerial, &tc.memberKey.PublicKey, tc.orgCAKey); err != nil {
+		t.Fatal(err)
+	}
+	_, err := tc.vaultSvc.Read(context.Background(), token, &VaultReadRequest{
+		OrgID: "org-001", ScopeID: "scope-1", EntryType: "env", Key: "ECIES",
+		ClientSideDecrypt: true,
+	})
+	var de *DomainError
+	if !errors.As(err, &de) || de.Kind != ErrorFailedPrecondition {
+		t.Fatalf("err = %v", err)
+	}
+	if !strings.Contains(de.PublicMessage, "hybrid member wraps") {
+		t.Fatalf("message = %q", de.PublicMessage)
 	}
 }
 

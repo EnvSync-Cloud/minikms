@@ -154,8 +154,9 @@ func TestEnforceAcceptsWriteProofForReEncrypt(t *testing.T) {
 	if principal.Kind != authn.KindUser || principal.ActorID != "user-1" {
 		t.Fatalf("principal = %+v", principal)
 	}
-	getProof := dpopProof(t, userKey, token, "GET", "https://api.envsync.cloud/api/secrets", now)
-	if code := callMethodCode(t, checker, pb.KMSService_ReEncrypt_FullMethodName, getProof, token); code != codes.Unauthenticated {
+	getProof := dpopProofJTI(t, userKey, token, "GET", "https://api.envsync.cloud/api/secrets", now, "get-proof-jti")
+	getChecker := enforceChecker(t, accessKey, now)
+	if code := callMethodCode(t, getChecker, pb.KMSService_ReEncrypt_FullMethodName, getProof, token); code != codes.Unauthenticated {
 		t.Fatalf("GET proof code = %s", code)
 	}
 }
@@ -289,10 +290,15 @@ func accessToken(t *testing.T, key *rsa.PrivateKey, jkt string, now time.Time) s
 
 func dpopProof(t *testing.T, key *ecdsa.PrivateKey, accessToken, htm, htu string, now time.Time) string {
 	t.Helper()
+	return dpopProofJTI(t, key, accessToken, htm, htu, now, "proof-jti")
+}
+
+func dpopProofJTI(t *testing.T, key *ecdsa.PrivateKey, accessToken, htm, htu string, now time.Time, jti string) string {
+	t.Helper()
 	x, y := coordinates(key)
 	sum := sha256.Sum256([]byte(accessToken))
 	tok := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
-		"jti": "proof-jti",
+		"jti": jti,
 		"htm": htm,
 		"htu": htu,
 		"iat": now.Unix(),

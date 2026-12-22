@@ -226,3 +226,23 @@ func TestUnwrapMemberWrap_LegacyNoncePrefixMKHM(t *testing.T) {
 		t.Fatal("malformed MKHM wrap succeeded")
 	}
 }
+
+func TestUnwrapMemberWrap_HybridOpenFailureDoesNotFallback(t *testing.T) {
+	member, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgCA, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgCABytes := MarshalECPrivateKey(orgCA)
+	defer ZeroizeBytes(orgCABytes)
+	eph, wrapped, err := WrapKeyForMemberHybrid(&member.PublicKey, "org-001", orgCABytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UnwrapMemberWrap(member, "org-other", eph, wrapped); err == nil {
+		t.Fatal("wrong org AAD succeeded via legacy fallback")
+	}
+}

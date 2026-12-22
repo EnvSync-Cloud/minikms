@@ -4,8 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/envsync-cloud/minikms/internal/crypto"
 )
@@ -48,10 +49,11 @@ func NewOrgWrapKeyManager(store OrgWrapKeyStore, orgKeyMgr *OrgKeyManager) *OrgW
 
 // Seal encrypts plaintext to the org's X-Wing wrap key, creating the key on first use.
 func (m *OrgWrapKeyManager) Seal(ctx context.Context, orgID string, plaintext, aad []byte) ([]byte, error) {
-	pub, _, err := m.getOrCreate(ctx, orgID)
+	pub, priv, err := m.getOrCreate(ctx, orgID)
 	if err != nil {
 		return nil, err
 	}
+	defer crypto.ZeroizeBytes(priv)
 	return crypto.SealMKHW(pub, plaintext, aad)
 }
 
@@ -126,6 +128,9 @@ func (m *OrgWrapKeyManager) getOrCreate(ctx context.Context, orgID string) (pub,
 }
 
 func (m *OrgWrapKeyManager) openRecord(orgID string, rec *OrgWrapKeyRecord) (pub, priv []byte, err error) {
+	if rec.Suite != crypto.SuiteXWing {
+		return nil, nil, fmt.Errorf("unsupported org wrap key suite 0x%04x", rec.Suite)
+	}
 	orgKey, err := m.orgKeyMgr.DeriveOrgKey(orgID)
 	if err != nil {
 		return nil, nil, err
@@ -151,11 +156,11 @@ func isUniqueViolation(err error) bool {
 	if err == nil {
 		return false
 	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "duplicate") ||
-		strings.Contains(msg, "unique") ||
-		strings.Contains(msg, "org_wrap_keys") ||
-		errors.Is(err, errWrapKeyExists)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return true
+	}
+	return errors.Is(err, errWrapKeyExists)
 }
 
 var errWrapKeyExists = errors.New("org wrap key already exists")

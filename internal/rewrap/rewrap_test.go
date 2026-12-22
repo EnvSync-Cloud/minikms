@@ -70,6 +70,9 @@ func TestRewrapDryRun(t *testing.T) {
 	if f.store.updates != 0 || f.store.commits != 0 {
 		t.Fatalf("writes recorded updates=%d commits=%d", f.store.updates, f.store.commits)
 	}
+	if f.store.wrapLocks != 0 {
+		t.Fatalf("dry-run wrap locks = %d", f.store.wrapLocks)
+	}
 	if f.store.rollbacks != 1 {
 		t.Fatalf("rollbacks = %d", f.store.rollbacks)
 	}
@@ -93,6 +96,9 @@ func TestRewrapCommit(t *testing.T) {
 	assertNoKeyHex(t, out, f.oldKey, f.newKey)
 	if f.store.updates != 6 || f.store.commits != 1 || f.store.rollbacks != 0 {
 		t.Fatalf("updates=%d commits=%d rollbacks=%d", f.store.updates, f.store.commits, f.store.rollbacks)
+	}
+	if f.store.wrapLocks != 1 {
+		t.Fatalf("wrap locks = %d", f.store.wrapLocks)
 	}
 	if len(f.store.begins) != 1 || f.store.begins[0] {
 		t.Fatalf("begins = %v, want one read-write transaction", f.store.begins)
@@ -296,6 +302,29 @@ func TestRewrapOrgWrapKeysAndBootstrapGrants(t *testing.T) {
 	}
 	crypto.ZeroizeBytes(got)
 	mustNotOpen(t, f.oldKey, "org-a", rewrappedGrant, grantAAD)
+}
+
+func TestRewrapFailsIfWrapKeyRemainsOnOldRoot(t *testing.T) {
+	f := newFixture(t)
+	latePlain := randomBytes(t, 32)
+	t.Cleanup(func() { crypto.ZeroizeBytes(latePlain) })
+	lateAAD := keys.OrgWrapKeyAAD("org-late", crypto.SuiteXWing)
+	lateCT := mustSeal(t, f.oldKey, "org-late", latePlain, lateAAD)
+	f.store.lateWrapKeys = []rewrap.OrgWrapKeyRow{{
+		OrgID:               "org-late",
+		Suite:               crypto.SuiteXWing,
+		EncryptedPrivateKey: lateCT,
+	}}
+	_, err := f.run(t, false)
+	if err == nil {
+		t.Fatal("expected leftover wrap key to fail")
+	}
+	if !strings.Contains(err.Error(), "still sealed to the current root key") {
+		t.Fatalf("err = %v", err)
+	}
+	if f.store.commits != 0 {
+		t.Fatalf("commits = %d", f.store.commits)
+	}
 }
 
 func TestOutputOmitsKeyHex(t *testing.T) {
@@ -947,18 +976,20 @@ func (denyStore) Begin(context.Context, bool) (rewrap.Tx, error) {
 }
 
 type memStore struct {
-	kvs         map[string]rewrap.KeyVersionRow
-	certs       map[string]rewrap.CertificateRow
-	wrapKeys    map[string]rewrap.OrgWrapKeyRow
-	grants      map[string]rewrap.BootstrapGrantRow
-	read        map[string]bool
-	listedTypes []string
-	active      bool
-	begins      []bool
-	updates     int
-	commits     int
-	rollbacks   int
-	commitErr   error
+	kvs          map[string]rewrap.KeyVersionRow
+	certs        map[string]rewrap.CertificateRow
+	wrapKeys     map[string]rewrap.OrgWrapKeyRow
+	grants       map[string]rewrap.BootstrapGrantRow
+	lateWrapKeys []rewrap.OrgWrapKeyRow
+	read         map[string]bool
+	listedTypes  []string
+	active       bool
+	begins       []bool
+	updates      int
+	commits      int
+	rollbacks    int
+	wrapLocks    int
+	commitErr    error
 }
 
 func newMemStore() *memStore {
@@ -1035,17 +1066,26 @@ func (s *memStore) snapshot() map[string][]byte {
 }
 
 type memTx struct {
-	store        *memStore
-	readOnly     bool
-	kvs          map[string]rewrap.KeyVersionRow
-	certs        map[string]rewrap.CertificateRow
-	wrapKeys     map[string]rewrap.OrgWrapKeyRow
-	grants       map[string]rewrap.BootstrapGrantRow
-	kvOverlay    map[string][]byte
-	certOverlay  map[string][]byte
-	wrapOverlay  map[string][]byte
-	grantOverlay map[string][]byte
-	closed       bool
+	store         *memStore
+	readOnly      bool
+	kvs           map[string]rewrap.KeyVersionRow
+	certs         map[string]rewrap.CertificateRow
+	wrapKeys      map[string]rewrap.OrgWrapKeyRow
+	grants        map[string]rewrap.BootstrapGrantRow
+	kvOverlay     map[string][]byte
+	certOverlay   map[string][]byte
+	wrapOverlay   map[string][]byte
+	grantOverlay  map[string][]byte
+	listWrapCalls int
+	closed        bool
+}
+
+func (t *memTx) LockOrgWrapKeys(context.Context) error {
+	if t.readOnly {
+		return nil
+	}
+	t.store.wrapLocks++
+	return nil
 }
 
 func (t *memTx) ListKeyVersions(context.Context) ([]rewrap.KeyVersionRow, error) {
@@ -1131,6 +1171,7 @@ func (t *memTx) ReadCertificate(_ context.Context, id string) ([]byte, error) {
 }
 
 func (t *memTx) ListOrgWrapKeys(context.Context) ([]rewrap.OrgWrapKeyRow, error) {
+	t.listWrapCalls++
 	ids := make([]string, 0, len(t.wrapKeys))
 	for id := range t.wrapKeys {
 		ids = append(ids, id)
@@ -1140,8 +1181,19 @@ func (t *memTx) ListOrgWrapKeys(context.Context) ([]rewrap.OrgWrapKeyRow, error)
 	for _, id := range ids {
 		row := t.wrapKeys[id]
 		t.store.read["wrap:"+id] = true
-		row.EncryptedPrivateKey = append([]byte(nil), row.EncryptedPrivateKey...)
+		if ct, ok := t.wrapOverlay[id]; ok {
+			row.EncryptedPrivateKey = append([]byte(nil), ct...)
+		} else {
+			row.EncryptedPrivateKey = append([]byte(nil), row.EncryptedPrivateKey...)
+		}
 		out = append(out, row)
+	}
+	if t.listWrapCalls > 1 {
+		for _, row := range t.store.lateWrapKeys {
+			cp := row
+			cp.EncryptedPrivateKey = append([]byte(nil), row.EncryptedPrivateKey...)
+			out = append(out, cp)
+		}
 	}
 	return out, nil
 }

@@ -62,6 +62,9 @@ type Store interface {
 
 // Tx is one rewrap transaction. Updates stay uncommitted until Commit.
 type Tx interface {
+	// LockOrgWrapKeys takes SHARE ROW EXCLUSIVE on org_wrap_keys so a writing
+	// rewrap cannot miss an insert from minikms-backfill. Dry-run must not call it.
+	LockOrgWrapKeys(ctx context.Context) error
 	ListKeyVersions(ctx context.Context) ([]KeyVersionRow, error)
 	ListCertificates(ctx context.Context, certTypes []string) ([]CertificateRow, error)
 	UpdateKeyVersion(ctx context.Context, id string, encryptedKey []byte) error

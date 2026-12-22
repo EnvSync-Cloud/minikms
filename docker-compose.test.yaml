@@ -108,7 +108,8 @@ services:
         psql -h postgres-test -U minikms_test -d minikms_test -f /migrations/006_env_ca.sql &&
         psql -h postgres-test -U minikms_test -d minikms_test -f /migrations/007_pending_org_ca.sql &&
         psql -h postgres-test -U minikms_test -d minikms_test -f /migrations/008_org_bootstrap_grants.sql &&
-        psql -h postgres-test -U minikms_test -d minikms_test -f /migrations/009_org_wrap_keys.sql
+        psql -h postgres-test -U minikms_test -d minikms_test -f /migrations/009_org_wrap_keys.sql &&
+        psql -h postgres-test -U minikms_test -d minikms_test -f /migrations/010_vault_entry_unique_nulls.sql
 
   minikms-1:
     <<: *minikms-service

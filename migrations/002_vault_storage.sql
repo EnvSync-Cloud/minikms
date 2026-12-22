@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS vault_entries (
     created_by      TEXT,                   -- member_id who created this version
 
     CONSTRAINT unique_active_version
-      UNIQUE (org_id, scope_id, entry_type, key, env_type_id, version)
+      UNIQUE NULLS NOT DISTINCT (org_id, scope_id, entry_type, key, env_type_id, version)
 );
 
 CREATE INDEX idx_vault_entries_scope

@@ -381,12 +381,12 @@ func (s *KMSService) ReEncrypt(ctx context.Context, req *ReEncryptRequest) (*ReE
 	if err != nil {
 		return nil, internalError("failed to track encryption", err)
 	}
+	_ = s.auditLogger.Log(ctx, principal.TenantID, "reencrypt", principal.ActorID,
+		fmt.Sprintf("Re-encrypted data for scope %s from key version %s to %s", req.ScopeID, req.SourceKeyVersionID, destID), "")
+
 	if status == crypto.KeyStatusRotatePending {
 		s.emitRotationPending(principal.TenantID, principal.ActorID, req.ScopeID, destID)
 	}
-
-	_ = s.auditLogger.Log(ctx, principal.TenantID, "reencrypt", principal.ActorID,
-		fmt.Sprintf("Re-encrypted data for scope %s from key version %s to %s", req.ScopeID, req.SourceKeyVersionID, destID), "")
 
 	return &ReEncryptResponse{
 		Ciphertext:   base64.StdEncoding.EncodeToString(sealed),

@@ -41,6 +41,8 @@ SET session_token = $1
 WHERE org_id = $2`
 
 	readBootstrapGrantSQL = `SELECT session_token FROM org_bootstrap_grants WHERE org_id = $1`
+
+	orgWrapKeyLockSQL = `LOCK TABLE org_wrap_keys IN SHARE ROW EXCLUSIVE MODE`
 )
 
 // PostgresStore implements Store with pgx against the miniKMS schema.
@@ -135,6 +137,16 @@ func txOptions(readOnly bool) pgx.TxOptions {
 type postgresTx struct {
 	tx        pgx.Tx
 	forUpdate bool
+}
+
+func (t *postgresTx) LockOrgWrapKeys(ctx context.Context) error {
+	if !t.forUpdate {
+		return nil
+	}
+	if _, err := t.tx.Exec(ctx, orgWrapKeyLockSQL); err != nil {
+		return fmt.Errorf("lock org_wrap_keys: %w", err)
+	}
+	return nil
 }
 
 func (t *postgresTx) ListKeyVersions(ctx context.Context) ([]KeyVersionRow, error) {

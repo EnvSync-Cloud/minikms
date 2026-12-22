@@ -172,11 +172,11 @@ func (v *VaultService) Write(ctx context.Context, sessionToken string, req *Vaul
 	}
 
 	_ = v.auditLogger.Log(ctx, req.OrgID, "vault_write", req.CreatedBy,
-		fmt.Sprintf("Wrote %s/%s/%s v%d", req.ScopeID, req.EntryType, req.Key, version), "")
+		fmt.Sprintf("Wrote %s/%s/%s v%d", req.ScopeID, req.EntryType, req.Key, entry.Version), "")
 
 	return &VaultWriteResponse{
 		ID:           entry.ID,
-		Version:      version,
+		Version:      entry.Version,
 		KeyVersionID: keyVersionID,
 	}, nil
 }
@@ -572,6 +572,9 @@ func (v *VaultService) decryptEntry(ctx context.Context, session *ValidateSessio
 				return nil, NewDomainError(ErrorFailedPrecondition, "member key wrapping is not available", err)
 			}
 			return nil, internalError("failed to get member wrap data", err)
+		}
+		if crypto.IsMemberHybridWrap(wrappedKey) {
+			return nil, NewDomainError(ErrorFailedPrecondition, "hybrid member wraps cannot be client-side decrypted", nil)
 		}
 
 		resp.EncryptedValue = inner

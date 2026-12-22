@@ -26,6 +26,7 @@ psql -v ON_ERROR_STOP=1 "$MINIKMS_DB_URL" -f "$PROJECT_DIR/migrations/006_env_ca
 psql -v ON_ERROR_STOP=1 "$MINIKMS_DB_URL" -f "$PROJECT_DIR/migrations/007_pending_org_ca.sql"
 psql -v ON_ERROR_STOP=1 "$MINIKMS_DB_URL" -f "$PROJECT_DIR/migrations/008_org_bootstrap_grants.sql"
 psql -v ON_ERROR_STOP=1 "$MINIKMS_DB_URL" -f "$PROJECT_DIR/migrations/009_org_wrap_keys.sql"
+psql -v ON_ERROR_STOP=1 "$MINIKMS_DB_URL" -f "$PROJECT_DIR/migrations/010_vault_entry_unique_nulls.sql"
 
 echo "Running E2E tests..."
 export MINIKMS_REDIS_URL="redis://localhost:6380/0"

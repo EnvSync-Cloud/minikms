@@ -9,6 +9,12 @@ import (
 	"github.com/envsync-cloud/minikms/internal/escrow"
 )
 
+func TestOrgWrapKeyLockSQL(t *testing.T) {
+	if orgWrapKeyLockSQL != `LOCK TABLE org_wrap_keys IN SHARE ROW EXCLUSIVE MODE` {
+		t.Fatalf("lock SQL = %q", orgWrapKeyLockSQL)
+	}
+}
+
 func TestTxOptions(t *testing.T) {
 	readOnly := txOptions(true)
 	if readOnly.AccessMode != pgx.ReadOnly {

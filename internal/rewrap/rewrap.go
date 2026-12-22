@@ -228,6 +228,11 @@ func Run(ctx context.Context, store Store, opts Options, out io.Writer) error {
 }
 
 func rewrapTx(ctx context.Context, tx Tx, opts Options, secrets *secretBufs) (report, error) {
+	if !opts.DryRun {
+		if err := tx.LockOrgWrapKeys(ctx); err != nil {
+			return report{}, err
+		}
+	}
 	certTypes := OrgKeySealedCertTypes()
 	keyVersions, err := tx.ListKeyVersions(ctx)
 	if err != nil {
@@ -355,10 +360,30 @@ func rewrapTx(ctx context.Context, tx Tx, opts Options, secrets *secretBufs) (re
 				return rep, err
 			}
 		}
+		if err := verifyOrgWrapKeysOnNewRoot(ctx, tx, secrets, oldCache, newCache, opts.OldKey, opts.NewKey); err != nil {
+			return rep, err
+		}
 	}
 
 	rep.markRewrapped()
 	return rep, nil
+}
+
+func verifyOrgWrapKeysOnNewRoot(ctx context.Context, tx Tx, secrets *secretBufs, oldCache, newCache map[string][]byte, oldRoot, newRoot []byte) error {
+	rows, err := tx.ListOrgWrapKeys(ctx)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		aad := keys.OrgWrapKeyAAD(row.OrgID, row.Suite)
+		if _, openErr := openWith(secrets, oldCache, oldRoot, row.OrgID, row.EncryptedPrivateKey, aad); openErr == nil {
+			return fmt.Errorf("org wrap key for %s is still sealed to the current root key", row.OrgID)
+		}
+		if _, openErr := openWith(secrets, newCache, newRoot, row.OrgID, row.EncryptedPrivateKey, aad); openErr != nil {
+			return fmt.Errorf("org wrap key for %s could not be opened with the new root key", row.OrgID)
+		}
+	}
+	return nil
 }
 
 func (o Options) mode() string {

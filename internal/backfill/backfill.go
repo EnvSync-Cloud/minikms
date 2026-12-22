@@ -24,6 +24,8 @@ const createdBy = "minikms-backfill"
 type Options struct {
 	DryRun  bool
 	Confirm bool
+	// Errors receives per-entry failure lines. Nil discards them.
+	Errors io.Writer
 }
 
 // Report is the count summary printed by the command.
@@ -43,7 +45,9 @@ func (r Report) String() string {
 // Store is the vault and org-CA surface used by a backfill.
 type Store interface {
 	ListLatestVaultEntries(ctx context.Context) ([]*store.VaultEntry, error)
-	GetOrgCA(ctx context.Context, orgID, envID string) (*pkistore.CertRecord, error)
+	ListOrgIntermediateCAs(ctx context.Context, orgID string) ([]*pkistore.CertRecord, error)
+	GetOrgCAWraps(ctx context.Context, orgID string) ([]*keys.OrgCAWrapRecord, error)
+	GetCertificateBySerialWithKey(ctx context.Context, serialNumber string) (*pkistore.CertRecord, error)
 	CommitMigratedVaultEntry(ctx context.Context, source, migrated *store.VaultEntry) error
 }
 
@@ -87,6 +91,10 @@ func (r *Runner) Run(ctx context.Context, opts Options, hybridWrites bool, out i
 	if !opts.DryRun {
 		rep.Mode = "commit"
 	}
+	errOut := opts.Errors
+	if errOut == nil {
+		errOut = io.Discard
+	}
 
 	entries, err := r.store.ListLatestVaultEntries(ctx)
 	if err != nil {
@@ -101,6 +109,8 @@ func (r *Runner) Run(ctx context.Context, opts Options, hybridWrites bool, out i
 				continue
 			}
 			rep.Failed++
+			_, _ = fmt.Fprintf(errOut, "%s/%s/%s/%s/%d: %v\n",
+				entry.OrgID, entry.ScopeID, entry.EntryType, entry.Key, entry.Version, err)
 			continue
 		}
 		rep.Migrated++
@@ -163,10 +173,41 @@ func (r *Runner) migrateOne(ctx context.Context, entry *store.VaultEntry, dryRun
 }
 
 func (r *Runner) openECIES(ctx context.Context, orgID string, blob []byte) ([]byte, error) {
-	record, err := r.store.GetOrgCA(ctx, orgID, "")
+	var first error
+	wraps, err := r.store.GetOrgCAWraps(ctx, orgID)
 	if err != nil {
 		return nil, err
 	}
+	for _, wrap := range wraps {
+		plain, openErr := r.decryptECIESWithMemberWrap(ctx, orgID, wrap, blob)
+		if openErr == nil {
+			return plain, nil
+		}
+		if first == nil {
+			first = openErr
+		}
+	}
+
+	cas, err := r.store.ListOrgIntermediateCAs(ctx, orgID)
+	if err != nil {
+		return nil, err
+	}
+	for _, rec := range cas {
+		plain, openErr := r.decryptECIESWithCA(orgID, rec, blob)
+		if openErr == nil {
+			return plain, nil
+		}
+		if first == nil {
+			first = openErr
+		}
+	}
+	if first != nil {
+		return nil, first
+	}
+	return nil, fmt.Errorf("durable org CA private key is not available")
+}
+
+func (r *Runner) decryptECIESWithCA(orgID string, record *pkistore.CertRecord, blob []byte) ([]byte, error) {
 	if record == nil || len(record.EncryptedPrivateKey) == 0 {
 		return nil, fmt.Errorf("durable org CA private key is not available")
 	}
@@ -177,6 +218,37 @@ func (r *Runner) openECIES(ctx context.Context, orgID string, blob []byte) ([]by
 	}
 	defer crypto.ZeroizeBytes(keyBytes)
 	orgCAKey, err := crypto.UnmarshalECPrivateKey(keyBytes)
+	if err != nil {
+		return nil, err
+	}
+	return crypto.ECIESDecrypt(orgCAKey, blob, "envsync-ecies-v1", orgID, []byte(orgID))
+}
+
+func (r *Runner) decryptECIESWithMemberWrap(ctx context.Context, orgID string, wrap *keys.OrgCAWrapRecord, blob []byte) ([]byte, error) {
+	orgKeyMgr := r.dek.OrgKeyManager()
+	if orgKeyMgr == nil {
+		return nil, fmt.Errorf("organization key manager is not configured")
+	}
+	if wrap == nil || wrap.RevokedAt != nil {
+		return nil, fmt.Errorf("member wrap is not available")
+	}
+	cert, err := r.store.GetCertificateBySerialWithKey(ctx, wrap.CertSerial)
+	if err != nil {
+		return nil, err
+	}
+	if cert == nil {
+		return nil, fmt.Errorf("managed member key is not available")
+	}
+	memberPriv, err := keys.OpenMemberPrivateKey(orgKeyMgr, orgID, wrap.CertSerial, cert.EncryptedPrivateKey)
+	if err != nil {
+		return nil, err
+	}
+	orgCABytes, err := crypto.UnwrapMemberWrap(memberPriv, orgID, wrap.EphemeralPub, wrap.WrappedKey)
+	if err != nil {
+		return nil, err
+	}
+	defer crypto.ZeroizeBytes(orgCABytes)
+	orgCAKey, err := crypto.UnmarshalECPrivateKey(orgCABytes)
 	if err != nil {
 		return nil, err
 	}

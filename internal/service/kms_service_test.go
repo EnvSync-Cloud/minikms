@@ -183,17 +183,6 @@ func TestKMSService_ReEncryptRotationPending(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := svc.Decrypt(ctx, &DecryptRequest{
-		TenantID: "org-re-rot", ScopeID: "app-re-rot",
-		Ciphertext: re.Ciphertext, AAD: "dst",
-		KeyVersionID: re.KeyVersionID,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(got.Plaintext, []byte("rotate-me")) {
-		t.Fatalf("plaintext = %q", got.Plaintext)
-	}
 
 	deadline := time.Now().Add(2 * time.Second)
 	foundPending := false
@@ -221,6 +210,49 @@ func TestKMSService_ReEncryptRotationPending(t *testing.T) {
 	}
 	if !foundPending {
 		t.Fatal("missing key_rotation_pending audit event")
+	}
+
+	chrono := auditStore.EntriesForOrg("org-re-rot")
+	reIdx, pendIdx := -1, -1
+	for i, entry := range chrono {
+		if entry.Action == "reencrypt" {
+			reIdx = i
+		}
+		if entry.Action == "key_rotation_pending" {
+			pendIdx = i
+		}
+	}
+	if reIdx < 0 || pendIdx < 0 || reIdx >= pendIdx {
+		t.Fatalf("reencrypt index %d, pending index %d", reIdx, pendIdx)
+	}
+	if chrono[pendIdx].PreviousHash != chrono[reIdx].EntryHash {
+		t.Fatal("rotation-pending is not chained from reencrypt")
+	}
+	valid, err := auditStore.VerifyChain(ctx, "org-re-rot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !valid {
+		t.Fatal("audit chain forked")
+	}
+
+	got, err := svc.Decrypt(ctx, &DecryptRequest{
+		TenantID: "org-re-rot", ScopeID: "app-re-rot",
+		Ciphertext: re.Ciphertext, AAD: "dst",
+		KeyVersionID: re.KeyVersionID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got.Plaintext, []byte("rotate-me")) {
+		t.Fatalf("plaintext = %q", got.Plaintext)
+	}
+	valid, err = auditStore.VerifyChain(ctx, "org-re-rot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !valid {
+		t.Fatal("audit chain forked after decrypt")
 	}
 }
 

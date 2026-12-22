@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/envsync-cloud/minikms/internal/crypto"
 )
 
@@ -106,6 +108,37 @@ func TestOrgWrapKeyOpenMissing(t *testing.T) {
 	mgr := NewOrgWrapKeyManager(newMemWrapStore(), NewOrgKeyManager(holder))
 	if _, err := mgr.Open(context.Background(), "org-missing", []byte("MKHWx"), []byte("aad")); err == nil {
 		t.Fatal("open of missing wrap key succeeded")
+	}
+}
+
+func TestIsUniqueViolationUsesPgError(t *testing.T) {
+	if !isUniqueViolation(&pgconn.PgError{Code: "23505"}) {
+		t.Fatal("23505 not treated as unique")
+	}
+	if isUniqueViolation(fmt.Errorf("duplicate key value violates unique constraint org_wrap_keys")) {
+		t.Fatal("string match still used")
+	}
+	if !isUniqueViolation(errWrapKeyExists) {
+		t.Fatal("sentinel not treated as unique")
+	}
+}
+
+func TestOrgWrapKeyRejectsUnknownSuite(t *testing.T) {
+	holder := NewRootKeyHolder()
+	if err := holder.Load(testRootKeyHex); err != nil {
+		t.Fatal(err)
+	}
+	st := newMemWrapStore()
+	mgr := NewOrgWrapKeyManager(st, NewOrgKeyManager(holder))
+	if _, err := mgr.Seal(context.Background(), "org-suite", []byte("x"), []byte("org-suite")); err != nil {
+		t.Fatal(err)
+	}
+	st.rows["org-suite"].Suite = 0x0001
+	if _, err := mgr.Open(context.Background(), "org-suite", []byte("MKHWx"), []byte("org-suite")); err == nil {
+		t.Fatal("open accepted unknown suite")
+	}
+	if _, err := mgr.Seal(context.Background(), "org-suite", []byte("y"), []byte("org-suite")); err == nil {
+		t.Fatal("seal accepted unknown suite")
 	}
 }
 

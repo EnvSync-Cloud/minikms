@@ -52,21 +52,26 @@ func WrapKeyForMemberHybrid(memberPub *ecdsa.PublicKey, orgID string, orgCAPriv 
 
 // UnwrapMemberWrap opens a hybrid MKHM wrap, or a legacy ECDH wrap when the
 // stored GCM nonce collides with the MKHM magic. Authenticated legacy decoding
-// is accepted only after hybrid decoding fails; if both fail the hybrid error
-// is returned.
+// is accepted only when parseMemberHybrid fails; a well-formed hybrid that
+// fails to open does not fall through to GCM.
 func UnwrapMemberWrap(memberPriv *ecdsa.PrivateKey, orgID string, ephemeralPub, wrapped []byte) ([]byte, error) {
 	if !IsMemberHybridWrap(wrapped) {
 		return UnwrapKeyForMember(memberPriv, ephemeralPub, wrapped)
 	}
-	plain, err := UnwrapKeyForMemberHybrid(memberPriv, orgID, ephemeralPub, wrapped)
-	if err == nil {
-		return plain, nil
+	mkhw, skWrap, err := parseMemberHybrid(wrapped)
+	if err != nil {
+		legacy, legacyErr := UnwrapKeyForMember(memberPriv, ephemeralPub, wrapped)
+		if legacyErr == nil {
+			return legacy, nil
+		}
+		return nil, err
 	}
-	legacy, legacyErr := UnwrapKeyForMember(memberPriv, ephemeralPub, wrapped)
-	if legacyErr == nil {
-		return legacy, nil
+	xwingPriv, err := UnwrapKeyForMember(memberPriv, ephemeralPub, skWrap)
+	if err != nil {
+		return nil, fmt.Errorf("unwrap X-Wing member key: %w", err)
 	}
-	return nil, err
+	defer ZeroizeBytes(xwingPriv)
+	return OpenMKHW(xwingPriv, mkhw, []byte(orgID))
 }
 
 // UnwrapKeyForMemberHybrid opens a hybrid member wrap produced by WrapKeyForMemberHybrid.
