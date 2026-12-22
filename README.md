@@ -194,6 +194,21 @@ psql $MINIKMS_DB_URL -f migrations/010_vault_entry_unique_nulls.sql
 This creates the key, token, certificate, revocation, audit, vault, and versioned
 `key_escrow_sets` / `key_escrow_shares` storage used by miniKMS.
 
+Migration `010_vault_entry_unique_nulls.sql` changes `unique_active_version` to
+`UNIQUE NULLS NOT DISTINCT` so two rows cannot share a version when
+`env_type_id` is NULL. Older concurrent writes could already have stored that
+shape. 010 does not delete those ciphertexts: it keeps the newest live row at
+its version, assigns extras unused versions, and sets `deleted_at` on the extras
+so they cannot become the latest live value. Inspect remaining duplicates with:
+
+```sql
+SELECT org_id, scope_id, entry_type, key, version, count(*)
+FROM vault_entries
+WHERE env_type_id IS NULL
+GROUP BY 1, 2, 3, 4, 5
+HAVING count(*) > 1;
+```
+
 For root and Org CA disaster recovery, enable the audited Shamir escrow flow and
 follow the [escrow recovery runbook](docs/escrow-recovery-runbook.md). The
 `minikms-escrow` admin CLI exports owner-only custodian packages, enforces the

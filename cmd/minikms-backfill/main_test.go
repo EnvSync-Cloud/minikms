@@ -35,10 +35,15 @@ func TestParseFlagsDryRunHelp(t *testing.T) {
 }
 
 func TestValidateDBTLSMode(t *testing.T) {
+	t.Setenv("PGSSLMODE", "")
+
 	if err := validateDBTLSMode("postgres://db/minikms?sslmode=verify-full"); err != nil {
 		t.Fatal(err)
 	}
 	if err := validateDBTLSMode("postgres://db/minikms?sslmode=disable"); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateDBTLSMode("host=db sslmode=verify-ca"); err != nil {
 		t.Fatal(err)
 	}
 	err := validateDBTLSMode("postgres://user:secret@db/minikms?sslmode=prefer")
@@ -48,6 +53,55 @@ func TestValidateDBTLSMode(t *testing.T) {
 	if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "postgres://") {
 		t.Fatalf("error included the connection string: %s", err.Error())
 	}
+
+	t.Run("keyword duplicate uses last value in pgx so the DSN is rejected", func(t *testing.T) {
+		err := validateDBTLSMode("host=db sslmode=verify-full sslmode=prefer")
+		if err == nil {
+			t.Fatal("duplicate keyword sslmode was accepted")
+		}
+		err = validateDBTLSMode("host=db sslmode=prefer sslmode=verify-full")
+		if err == nil {
+			t.Fatal("duplicate keyword sslmode was accepted when the last value is verify-full")
+		}
+	})
+
+	t.Run("uppercase SSLMODE is not a pgx TLS setting", func(t *testing.T) {
+		if err := validateDBTLSMode("host=db SSLMODE=verify-full"); err == nil {
+			t.Fatal("uppercase SSLMODE was accepted")
+		}
+		if err := validateDBTLSMode("postgres://db/minikms?SSLMODE=verify-full"); err == nil {
+			t.Fatal("uppercase URL SSLMODE was accepted")
+		}
+	})
+
+	t.Run("URL duplicate sslmode is rejected even when the first value is verify-full", func(t *testing.T) {
+		err := validateDBTLSMode("postgres://user:secret@db/minikms?sslmode=verify-full&sslmode=prefer")
+		if err == nil {
+			t.Fatal("duplicate URL sslmode was accepted")
+		}
+		if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "postgres://") {
+			t.Fatalf("error included the connection string: %s", err.Error())
+		}
+		err = validateDBTLSMode("postgres://db/minikms?sslmode=prefer&sslmode=verify-full")
+		if err == nil {
+			t.Fatal("duplicate URL sslmode was accepted")
+		}
+	})
+
+	t.Run("PGSSLMODE is the effective mode when the DSN omits sslmode", func(t *testing.T) {
+		t.Setenv("PGSSLMODE", "verify-full")
+		if err := validateDBTLSMode("host=db"); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PGSSLMODE", "prefer")
+		if err := validateDBTLSMode("host=db"); err == nil {
+			t.Fatal("PGSSLMODE=prefer was accepted")
+		}
+		t.Setenv("PGSSLMODE", "prefer")
+		if err := validateDBTLSMode("host=db sslmode=verify-full"); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestHandleExitCodes(t *testing.T) {

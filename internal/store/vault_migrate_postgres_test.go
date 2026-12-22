@@ -78,7 +78,7 @@ func TestWriteVersusMigrateNullEnvTypeID(t *testing.T) {
 		}
 
 		var wg sync.WaitGroup
-		errCh := make(chan error, 2)
+		var writeErr, migrateErr error
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
@@ -90,7 +90,7 @@ func TestWriteVersusMigrateNullEnvTypeID(t *testing.T) {
 				EncryptedValue: []byte("live-write"),
 				KeyVersionID:   "kv",
 			}
-			errCh <- s.WriteVaultEntry(ctx, entry)
+			writeErr = s.WriteVaultEntry(ctx, entry)
 		}()
 		go func() {
 			defer wg.Done()
@@ -98,32 +98,38 @@ func TestWriteVersusMigrateNullEnvTypeID(t *testing.T) {
 				EncryptedValue: []byte("migrated"),
 				KeyVersionID:   "kv",
 			}
-			errCh <- s.CommitMigratedVaultEntry(ctx, source, migrated)
+			migrateErr = s.CommitMigratedVaultEntry(ctx, source, migrated)
 		}()
 		wg.Wait()
-		close(errCh)
-		for err := range errCh {
-			if err != nil && !errors.Is(err, ErrVaultSourceNotCurrent) {
-				t.Fatalf("iteration %d: %v", i, err)
-			}
+		if writeErr != nil {
+			t.Fatalf("iteration %d: live write: %v", i, writeErr)
+		}
+		if migrateErr != nil && !errors.Is(migrateErr, ErrVaultSourceNotCurrent) {
+			t.Fatalf("iteration %d: migrate: %v", i, migrateErr)
 		}
 
 		rows, err := s.pool.Query(ctx, `
-			SELECT version FROM vault_entries
+			SELECT version, encrypted_value FROM vault_entries
 			WHERE org_id = $1 AND scope_id = 'scope' AND entry_type = 'env' AND key = 'KEY'
 			  AND env_type_id IS NULL AND destroyed = FALSE AND deleted_at IS NULL
 			ORDER BY version`, orgID)
 		if err != nil {
 			t.Fatal(err)
 		}
+		type liveRow struct {
+			version int
+			value   []byte
+		}
+		var live []liveRow
 		seen := map[int]int{}
 		for rows.Next() {
-			var version int
-			if err := rows.Scan(&version); err != nil {
+			var row liveRow
+			if err := rows.Scan(&row.version, &row.value); err != nil {
 				rows.Close()
 				t.Fatal(err)
 			}
-			seen[version]++
+			live = append(live, row)
+			seen[row.version]++
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
@@ -134,9 +140,101 @@ func TestWriteVersusMigrateNullEnvTypeID(t *testing.T) {
 				t.Fatalf("iteration %d: version %d has %d live rows", i, version, n)
 			}
 		}
-		if len(seen) == 0 {
+		if len(live) == 0 {
 			t.Fatalf("iteration %d: no live rows", i)
 		}
+		latest := live[len(live)-1]
+		if string(latest.value) != "live-write" {
+			t.Fatalf("iteration %d: latest v%d = %q, want live-write", i, latest.version, latest.value)
+		}
+	}
+}
+
+func TestMigration010ReassignsDuplicateNullEnvVersions(t *testing.T) {
+	s := setupVaultPostgres(t)
+	ctx := context.Background()
+	if _, err := s.pool.Exec(ctx, `ALTER TABLE vault_entries DROP CONSTRAINT IF EXISTS unique_active_version`); err != nil {
+		t.Fatalf("drop constraint: %v", err)
+	}
+	orgID := "dup-null-" + uuid.NewString()
+	insert := `
+		INSERT INTO vault_entries (org_id, scope_id, entry_type, key, env_type_id, encrypted_value, key_version_id, version)
+		VALUES ($1, 'scope', 'env', 'KEY', NULL, $2, 'kv', 1)`
+	if _, err := s.pool.Exec(ctx, insert, orgID, []byte("first")); err != nil {
+		t.Fatalf("first insert: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, insert, orgID, []byte("second")); err != nil {
+		t.Fatalf("duplicate insert: %v", err)
+	}
+	sql, err := os.ReadFile(filepath.Join("..", "..", "migrations", "010_vault_entry_unique_nulls.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pool.Exec(ctx, string(sql)); err != nil {
+		t.Fatalf("apply 010 with duplicates: %v", err)
+	}
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT version, encrypted_value, deleted_at IS NULL
+		FROM vault_entries
+		WHERE org_id = $1 AND scope_id = 'scope' AND entry_type = 'env' AND key = 'KEY'
+		  AND env_type_id IS NULL AND destroyed = FALSE
+		ORDER BY version`, orgID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	type row struct {
+		version int
+		value   []byte
+		live    bool
+	}
+	var got []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.version, &r.value, &r.live); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("rows = %d, want 2 (historical values must be kept)", len(got))
+	}
+	seenVer := map[int]int{}
+	seenVal := map[string]bool{}
+	var live []row
+	for _, r := range got {
+		seenVer[r.version]++
+		seenVal[string(r.value)] = true
+		if r.live {
+			live = append(live, r)
+		}
+	}
+	for version, n := range seenVer {
+		if n != 1 {
+			t.Fatalf("version %d still duplicated (%d rows)", version, n)
+		}
+	}
+	if !seenVal["first"] || !seenVal["second"] {
+		t.Fatalf("values = %v, want first and second", seenVal)
+	}
+	if len(live) != 1 {
+		t.Fatalf("live rows = %d, want 1", len(live))
+	}
+	if live[0].version != 1 {
+		t.Fatalf("canonical live version = %d, want 1", live[0].version)
+	}
+
+	_, err = s.pool.Exec(ctx, insert, orgID, []byte("three"))
+	if err == nil {
+		t.Fatal("duplicate NULL env_type_id version was accepted after 010")
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+		t.Fatalf("err = %v", err)
 	}
 }
 

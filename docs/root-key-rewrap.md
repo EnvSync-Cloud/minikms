@@ -21,6 +21,9 @@ The command reads and updates:
   CAs are stored as `org_intermediate_ca` with associated data
   `org-ca-key:<org_id>:<serial_number>`. Managed member keys are stored as
   `member` with associated data `member-key:<org_id>:<serial_number>`.
+  Envelope-encrypted member private keys are rewrapped. A non-null legacy raw
+  member private key is skipped and left unchanged; wrap those rows with
+  `minikms-wrap-member-keys` if they must be sealed to the new root.
 - `org_wrap_keys.encrypted_private_key` for every organization wrap key.
   The associated data is `wrap-key:<org_id>:<suite hex>`.
 - `org_bootstrap_grants.session_token` for every sealed bootstrap session.

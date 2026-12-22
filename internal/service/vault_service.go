@@ -573,7 +573,7 @@ func (v *VaultService) decryptEntry(ctx context.Context, session *ValidateSessio
 			}
 			return nil, internalError("failed to get member wrap data", err)
 		}
-		if crypto.IsMemberHybridWrap(wrappedKey) {
+		if crypto.IsMemberHybridEnvelope(wrappedKey) {
 			return nil, NewDomainError(ErrorFailedPrecondition, "hybrid member wraps cannot be client-side decrypted", nil)
 		}
 

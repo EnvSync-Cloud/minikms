@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 
 	"github.com/envsync-cloud/minikms/internal/backfill"
 	"github.com/envsync-cloud/minikms/internal/keys"
@@ -71,27 +70,6 @@ func execute(args []string, stdout, stderr io.Writer) error {
 	wrapMgr := keys.NewOrgWrapKeyManager(pgStore, orgKeyMgr)
 	opts.Errors = stderr
 	return backfill.NewRunner(pgStore, dekMgr, wrapMgr).Run(ctx, opts, hybridOn, stdout)
-}
-
-func validateDBTLSMode(connString string) error {
-	switch sslMode(connString) {
-	case "disable", "verify-ca", "verify-full":
-		return nil
-	default:
-		return fmt.Errorf("database URL must set sslmode=verify-full or sslmode=verify-ca; sslmode=disable is allowed only on a private network")
-	}
-}
-
-func sslMode(connString string) string {
-	lower := strings.ToLower(connString)
-	for _, part := range strings.FieldsFunc(lower, func(r rune) bool {
-		return r == ' ' || r == '&' || r == '?'
-	}) {
-		if strings.HasPrefix(part, "sslmode=") {
-			return strings.TrimPrefix(part, "sslmode=")
-		}
-	}
-	return ""
 }
 
 func parseFlags(args []string, stderr io.Writer) (dryRun bool, confirm bool, err error) {

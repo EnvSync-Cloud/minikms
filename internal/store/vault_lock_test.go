@@ -29,6 +29,9 @@ func TestMigration010VaultUniqueNulls(t *testing.T) {
 	if !bytes.Contains(b, []byte("UNIQUE NULLS NOT DISTINCT")) {
 		t.Fatal("migration 010 missing UNIQUE NULLS NOT DISTINCT")
 	}
+	if !bytes.Contains(b, []byte("keep_rank")) || !bytes.Contains(b, []byte("deleted_at")) {
+		t.Fatal("migration 010 missing non-destructive duplicate reconciliation")
+	}
 	b2, err := os.ReadFile(filepath.Join("..", "..", "migrations", "002_vault_storage.sql"))
 	if err != nil {
 		t.Fatal(err)

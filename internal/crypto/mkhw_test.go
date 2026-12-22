@@ -121,6 +121,9 @@ func TestMemberHybridWrapRoundTripAndLegacy(t *testing.T) {
 	if !IsMemberHybridWrap(wrapped) {
 		t.Fatal("hybrid wrap missing MKHM magic")
 	}
+	if !IsMemberHybridEnvelope(wrapped) {
+		t.Fatal("hybrid wrap failed envelope parse")
+	}
 	got, err := UnwrapKeyForMemberHybrid(member, "org-001", eph, wrapped)
 	if err != nil {
 		t.Fatal(err)
@@ -205,6 +208,9 @@ func TestUnwrapMemberWrap_LegacyNoncePrefixMKHM(t *testing.T) {
 	wrapped := gcm.Seal(nonce, nonce, orgCABytes, nil)
 	if !IsMemberHybridWrap(wrapped) {
 		t.Fatal("legacy wrap with MKHM nonce was not classified as hybrid")
+	}
+	if IsMemberHybridEnvelope(wrapped) {
+		t.Fatal("legacy MKHM-prefixed wrap parsed as hybrid envelope")
 	}
 	ephPub, err := marshalECPublicKey(&ephPriv.PublicKey)
 	if err != nil {

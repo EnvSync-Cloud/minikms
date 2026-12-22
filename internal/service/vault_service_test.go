@@ -256,18 +256,19 @@ func (m *mockVaultStore) GetVaultEntryHistory(_ context.Context, orgID, scopeID,
 // --- Test setup ---
 
 type vaultTestCtx struct {
-	vaultSvc     *VaultService
-	dekManager   *keys.AppDEKManager
-	sessionSvc   *SessionService
-	vaultStore   *mockVaultStore
-	certStore    *mockCertStore
-	orgCAKey     *ecdsa.PrivateKey
-	orgCACert    *x509.Certificate
-	memberKey    *ecdsa.PrivateKey
-	memberSerial string
-	orgKeyMgr    *keys.OrgKeyManager
-	orgCAWrapMgr *keys.OrgCAWrapManager
-	wrapKeys     *keys.OrgWrapKeyManager
+	vaultSvc       *VaultService
+	dekManager     *keys.AppDEKManager
+	sessionSvc     *SessionService
+	vaultStore     *mockVaultStore
+	certStore      *mockCertStore
+	orgCAKey       *ecdsa.PrivateKey
+	orgCACert      *x509.Certificate
+	memberKey      *ecdsa.PrivateKey
+	memberSerial   string
+	orgKeyMgr      *keys.OrgKeyManager
+	orgCAWrapMgr   *keys.OrgCAWrapManager
+	orgCAWrapStore *testutil.MockOrgCAWrapStore
+	wrapKeys       *keys.OrgWrapKeyManager
 }
 
 type memWrapStore struct {
@@ -402,18 +403,19 @@ func setupVaultTest(t *testing.T) *vaultTestCtx {
 	vaultSvc.SetWrapKeyManager(wrapKeys)
 
 	return &vaultTestCtx{
-		vaultSvc:     vaultSvc,
-		dekManager:   dekMgr,
-		sessionSvc:   sessionSvc,
-		vaultStore:   vaultStore,
-		certStore:    certStore,
-		orgCAKey:     orgCAKey,
-		orgCACert:    orgCACert,
-		memberKey:    memberKey,
-		memberSerial: memberSerial,
-		orgKeyMgr:    orgKeyMgr,
-		orgCAWrapMgr: orgCAWrapMgr,
-		wrapKeys:     wrapKeys,
+		vaultSvc:       vaultSvc,
+		dekManager:     dekMgr,
+		sessionSvc:     sessionSvc,
+		vaultStore:     vaultStore,
+		certStore:      certStore,
+		orgCAKey:       orgCAKey,
+		orgCACert:      orgCACert,
+		memberKey:      memberKey,
+		memberSerial:   memberSerial,
+		orgKeyMgr:      orgKeyMgr,
+		orgCAWrapMgr:   orgCAWrapMgr,
+		orgCAWrapStore: orgCAWrapStore,
+		wrapKeys:       wrapKeys,
 	}
 }
 
@@ -1359,6 +1361,47 @@ func TestVaultRead_ClientSideDecryptMemberHybridRejected(t *testing.T) {
 	}
 	if !strings.Contains(de.PublicMessage, "hybrid member wraps") {
 		t.Fatalf("message = %q", de.PublicMessage)
+	}
+}
+
+func TestVaultRead_ClientSideDecryptLegacyMKHMNonce(t *testing.T) {
+	tc := setupVaultTest(t)
+	ctx := context.Background()
+	token := createVaultSessionToken(t, tc, []string{"vault:read", "vault:write"})
+	if _, err := tc.vaultSvc.Write(ctx, token, &VaultWriteRequest{
+		OrgID: "org-001", ScopeID: "scope-1", EntryType: "env", Key: "ECIES",
+		Value: []byte("x"), CreatedBy: "member-001",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := tc.orgCAWrapStore.GetOrgCAWrap(ctx, "org-001", "member-001")
+	if err != nil || rec == nil {
+		t.Fatalf("wrap: %v", err)
+	}
+	blob := append([]byte(nil), rec.WrappedKey...)
+	if len(blob) < 4 {
+		t.Fatal("legacy wrap too short")
+	}
+	copy(blob, []byte("MKHM"))
+	rec.WrappedKey = blob
+	if err := tc.orgCAWrapStore.StoreOrgCAWrap(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	if !crypto.IsMemberHybridWrap(blob) {
+		t.Fatal("fixture is not MKHM-prefixed")
+	}
+	if crypto.IsMemberHybridEnvelope(blob) {
+		t.Fatal("legacy MKHM nonce parsed as hybrid envelope")
+	}
+	resp, err := tc.vaultSvc.Read(ctx, token, &VaultReadRequest{
+		OrgID: "org-001", ScopeID: "scope-1", EntryType: "env", Key: "ECIES",
+		ClientSideDecrypt: true,
+	})
+	if err != nil {
+		t.Fatalf("legacy MKHM nonce rejected: %v", err)
+	}
+	if !bytes.Equal(resp.MemberWrappedOrgCAKey, blob) {
+		t.Fatal("legacy wrap was not returned")
 	}
 }
 

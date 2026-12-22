@@ -13,9 +13,18 @@ const (
 	memberHybridHeaderSize = 4 + 1 + 2 + 4 + 4
 )
 
-// IsMemberHybridWrap reports whether a member wrap uses the hybrid X-Wing layout.
+// IsMemberHybridWrap reports whether a member wrap starts with the MKHM magic.
+// A legacy ECDH wrap whose GCM nonce collides with that prefix also matches.
 func IsMemberHybridWrap(wrapped []byte) bool {
 	return len(wrapped) >= 4 && string(wrapped[:4]) == memberHybridMagic
+}
+
+// IsMemberHybridEnvelope reports whether wrapped is a well-formed MKHM envelope
+// (magic, version, suite, and section lengths). A legacy ECDH wrap whose GCM
+// nonce starts with MKHM is not an envelope.
+func IsMemberHybridEnvelope(wrapped []byte) bool {
+	_, _, err := parseMemberHybrid(wrapped)
+	return err == nil
 }
 
 // WrapKeyForMemberHybrid wraps org CA private-key bytes to a member using X-Wing.
