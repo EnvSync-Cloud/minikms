@@ -8,7 +8,10 @@
 -- UNIQUE NULLS NOT DISTINCT would fail on those rows. Reconcile first:
 -- keep the newest live row at its original version, move extras to unused
 -- versions, and set deleted_at so they cannot become the latest live value.
--- encrypted_value is never deleted. Inspect leftovers with:
+-- encrypted_value is never deleted. Duplicate NULL-env_type_id rows that are
+-- renumbered are recorded in vault_entry_dedup_map so Destroy of the original
+-- version also destroys every value originally stored under that number.
+-- Inspect leftovers with:
 --
 --   SELECT org_id, scope_id, entry_type, key, version, count(*)
 --   FROM vault_entries
@@ -17,6 +20,16 @@
 --   HAVING count(*) > 1;
 
 BEGIN;
+
+CREATE TABLE IF NOT EXISTS vault_entry_dedup_map (
+    org_id             TEXT NOT NULL,
+    scope_id           TEXT NOT NULL,
+    entry_type         TEXT NOT NULL,
+    key                TEXT NOT NULL,
+    original_version   INTEGER NOT NULL,
+    reassigned_version INTEGER NOT NULL,
+    PRIMARY KEY (org_id, scope_id, entry_type, key, original_version, reassigned_version)
+);
 
 ALTER TABLE vault_entries DROP CONSTRAINT IF EXISTS unique_active_version;
 
@@ -28,6 +41,7 @@ WITH ranked AS (
     entry_type,
     key,
     env_type_id,
+    version,
     ROW_NUMBER() OVER (
       PARTITION BY org_id, scope_id, entry_type, key, env_type_id, version
       ORDER BY (deleted_at IS NULL AND NOT destroyed) DESC, created_at DESC, id DESC
@@ -35,7 +49,7 @@ WITH ranked AS (
   FROM vault_entries
 ),
 extras AS (
-  SELECT id, org_id, scope_id, entry_type, key, env_type_id
+  SELECT id, org_id, scope_id, entry_type, key, env_type_id, version AS original_version
   FROM ranked
   WHERE keep_rank > 1
 ),
@@ -48,6 +62,12 @@ maxv AS (
 assigned AS (
   SELECT
     extras.id,
+    extras.org_id,
+    extras.scope_id,
+    extras.entry_type,
+    extras.key,
+    extras.env_type_id,
+    extras.original_version,
     maxv.max_version + ROW_NUMBER() OVER (
       PARTITION BY extras.org_id, extras.scope_id, extras.entry_type, extras.key, extras.env_type_id
       ORDER BY extras.id
@@ -59,13 +79,22 @@ assigned AS (
    AND extras.entry_type = maxv.entry_type
    AND extras.key = maxv.key
    AND extras.env_type_id IS NOT DISTINCT FROM maxv.env_type_id
+),
+upd AS (
+  UPDATE vault_entries ve
+  SET
+    version = assigned.new_version,
+    deleted_at = COALESCE(ve.deleted_at, NOW())
+  FROM assigned
+  WHERE ve.id = assigned.id
+  RETURNING ve.id
 )
-UPDATE vault_entries ve
-SET
-  version = assigned.new_version,
-  deleted_at = COALESCE(ve.deleted_at, NOW())
-FROM assigned
-WHERE ve.id = assigned.id;
+INSERT INTO vault_entry_dedup_map (org_id, scope_id, entry_type, key, original_version, reassigned_version)
+SELECT a.org_id, a.scope_id, a.entry_type, a.key, a.original_version, a.new_version
+FROM assigned a
+JOIN upd ON upd.id = a.id
+WHERE a.env_type_id IS NULL
+ON CONFLICT DO NOTHING;
 
 ALTER TABLE vault_entries ADD CONSTRAINT unique_active_version
   UNIQUE NULLS NOT DISTINCT (org_id, scope_id, entry_type, key, env_type_id, version);

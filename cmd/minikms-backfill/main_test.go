@@ -10,19 +10,23 @@ import (
 )
 
 func TestParseFlagsDefaults(t *testing.T) {
-	dryRun, confirm, err := parseFlags(nil, io.Discard)
-	if err != nil || !dryRun || confirm {
-		t.Fatalf("dry=%t confirm=%t err=%v", dryRun, confirm, err)
+	opts, err := parseFlags(nil, io.Discard)
+	if err != nil || !opts.DryRun || opts.Confirm || opts.IncludeHistoricalCA {
+		t.Fatalf("dry=%t confirm=%t hist=%t err=%v", opts.DryRun, opts.Confirm, opts.IncludeHistoricalCA, err)
 	}
-	dryRun, confirm, err = parseFlags([]string{"--dry-run=false", "--confirm"}, io.Discard)
-	if err != nil || dryRun || !confirm {
-		t.Fatalf("dry=%t confirm=%t err=%v", dryRun, confirm, err)
+	opts, err = parseFlags([]string{"--dry-run=false", "--confirm"}, io.Discard)
+	if err != nil || opts.DryRun || !opts.Confirm || opts.IncludeHistoricalCA {
+		t.Fatalf("dry=%t confirm=%t hist=%t err=%v", opts.DryRun, opts.Confirm, opts.IncludeHistoricalCA, err)
+	}
+	opts, err = parseFlags([]string{"--include-historical-ca"}, io.Discard)
+	if err != nil || !opts.DryRun || !opts.IncludeHistoricalCA {
+		t.Fatalf("dry=%t hist=%t err=%v", opts.DryRun, opts.IncludeHistoricalCA, err)
 	}
 }
 
 func TestParseFlagsDryRunHelp(t *testing.T) {
 	var stderr bytes.Buffer
-	_, _, err := parseFlags([]string{"-h"}, &stderr)
+	_, err := parseFlags([]string{"-h"}, &stderr)
 	if !errors.Is(err, flag.ErrHelp) {
 		t.Fatalf("err=%v", err)
 	}
@@ -31,6 +35,9 @@ func TestParseFlagsDryRunHelp(t *testing.T) {
 	}
 	if bytes.Contains(stderr.Bytes(), []byte("trial-encrypt")) {
 		t.Fatal("help still describes trial encryption")
+	}
+	if !bytes.Contains(stderr.Bytes(), []byte("include-historical-ca")) {
+		t.Fatalf("help missing --include-historical-ca: %q", stderr.String())
 	}
 }
 
@@ -100,6 +107,33 @@ func TestValidateDBTLSMode(t *testing.T) {
 		t.Setenv("PGSSLMODE", "prefer")
 		if err := validateDBTLSMode("host=db sslmode=verify-full"); err != nil {
 			t.Fatal(err)
+		}
+	})
+
+	t.Run("unterminated quoted sslmode ending in backslash is a validation error", func(t *testing.T) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				t.Fatalf("panicked: %v", rec)
+			}
+		}()
+		err := validateDBTLSMode("host=db sslmode='verify-full\\")
+		if err == nil {
+			t.Fatal("unterminated quoted sslmode was accepted")
+		}
+		if strings.Contains(err.Error(), "runtime error") {
+			t.Fatalf("error leaked a panic: %s", err.Error())
+		}
+	})
+
+	t.Run("unix socket primary with verified TCP fallback is accepted", func(t *testing.T) {
+		if err := validateDBTLSMode("host=/var/run/postgresql,db sslmode=verify-full"); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("unix socket primary with unverified TCP fallback is rejected", func(t *testing.T) {
+		if err := validateDBTLSMode("host=/var/run/postgresql,db sslmode=prefer"); err == nil {
+			t.Fatal("unix socket plus unverified TCP fallback was accepted")
 		}
 	})
 }

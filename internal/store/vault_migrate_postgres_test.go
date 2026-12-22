@@ -238,6 +238,70 @@ func TestMigration010ReassignsDuplicateNullEnvVersions(t *testing.T) {
 	}
 }
 
+func TestMigration010DestroyFollowsDedupMap(t *testing.T) {
+	s := setupVaultPostgres(t)
+	ctx := context.Background()
+	if _, err := s.pool.Exec(ctx, `ALTER TABLE vault_entries DROP CONSTRAINT IF EXISTS unique_active_version`); err != nil {
+		t.Fatalf("drop constraint: %v", err)
+	}
+	orgID := "dup-destroy-" + uuid.NewString()
+	insert := `
+		INSERT INTO vault_entries (org_id, scope_id, entry_type, key, env_type_id, encrypted_value, key_version_id, version)
+		VALUES ($1, 'scope', 'env', 'KEY', NULL, $2, 'kv', 1)`
+	if _, err := s.pool.Exec(ctx, insert, orgID, []byte("first")); err != nil {
+		t.Fatalf("first insert: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, insert, orgID, []byte("second")); err != nil {
+		t.Fatalf("duplicate insert: %v", err)
+	}
+	sql, err := os.ReadFile(filepath.Join("..", "..", "migrations", "010_vault_entry_unique_nulls.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pool.Exec(ctx, string(sql)); err != nil {
+		t.Fatalf("apply 010 with duplicates: %v", err)
+	}
+
+	var originalVersion, reassignedVersion int
+	err = s.pool.QueryRow(ctx, `
+		SELECT original_version, reassigned_version
+		FROM vault_entry_dedup_map
+		WHERE org_id = $1 AND scope_id = 'scope' AND entry_type = 'env' AND key = 'KEY'`, orgID).
+		Scan(&originalVersion, &reassignedVersion)
+	if err != nil {
+		t.Fatalf("dedup map: %v", err)
+	}
+	if originalVersion != 1 {
+		t.Fatalf("original_version = %d, want 1", originalVersion)
+	}
+	if reassignedVersion == originalVersion {
+		t.Fatalf("reassigned_version = %d, want a new number", reassignedVersion)
+	}
+
+	n, err := s.DestroyVaultEntry(ctx, orgID, "scope", "env", "KEY", nil, originalVersion)
+	if err != nil {
+		t.Fatalf("Destroy(%d): %v", originalVersion, err)
+	}
+	if n < 2 {
+		t.Fatalf("destroyed %d rows, want both the retained and reassigned versions", n)
+	}
+
+	retained, err := s.GetVaultEntryVersion(ctx, orgID, "scope", "env", "KEY", nil, originalVersion)
+	if err != nil {
+		t.Fatalf("ReadVersion(%d): %v", originalVersion, err)
+	}
+	if retained != nil {
+		t.Fatalf("ReadVersion(%d) returned a live row after Destroy", originalVersion)
+	}
+	reassigned, err := s.GetVaultEntryVersion(ctx, orgID, "scope", "env", "KEY", nil, reassignedVersion)
+	if err != nil {
+		t.Fatalf("ReadVersion(%d): %v", reassignedVersion, err)
+	}
+	if reassigned != nil {
+		t.Fatalf("ReadVersion(%d) returned a reassigned row after Destroy(originalVersion)", reassignedVersion)
+	}
+}
+
 func TestGetNextVaultVersionTakesLock(t *testing.T) {
 	s := setupVaultPostgres(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -166,6 +166,14 @@ incompatible with current ECDH-only BYOK clients until the app-repo AC-8
 client work. `ClientSideDecrypt` returns `FailedPrecondition` when the member
 wrap is MKHM.
 
+`minikms-backfill` rewrites the latest live vault entry of each key from P-384
+ECIES layer 2 to MKHW. Dry-run is the default. A commit requires
+`MINIKMS_HYBRID_KEM_MODE=on`, `--dry-run=false`, and `--confirm`. By default
+the command opens ECIES using only the active durable Org CA. Rows sealed to a
+pre-rotation historical Org CA, or recoverable only through another member's
+wrap, are skipped. Pass `--include-historical-ca` only when you explicitly
+intend to move those rows onto the org-wide MKHW managed-read boundary.
+
 ## Deployment
 
 ### Prerequisites
@@ -199,7 +207,10 @@ Migration `010_vault_entry_unique_nulls.sql` changes `unique_active_version` to
 `env_type_id` is NULL. Older concurrent writes could already have stored that
 shape. 010 does not delete those ciphertexts: it keeps the newest live row at
 its version, assigns extras unused versions, and sets `deleted_at` on the extras
-so they cannot become the latest live value. Inspect remaining duplicates with:
+so they cannot become the latest live value. Renumbered NULL-`env_type_id`
+duplicates are recorded in `vault_entry_dedup_map`. Destroy of the original
+version also destroys every mapped reassigned version. Inspect remaining
+duplicates with:
 
 ```sql
 SELECT org_id, scope_id, entry_type, key, version, count(*)

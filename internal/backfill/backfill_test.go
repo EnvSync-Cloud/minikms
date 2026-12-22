@@ -251,6 +251,7 @@ func TestBackfillMigratesLatestECIESAndSkipsMKHW(t *testing.T) {
 	st.orgCAs[orgID] = []*pkistore.CertRecord{{
 		SerialNumber:        "ca1",
 		OrgID:               orgID,
+		Status:              "active",
 		EncryptedPrivateKey: sealedCA,
 	}}
 	st.entries["legacy-v1"] = &store.VaultEntry{
@@ -428,6 +429,7 @@ func setupLegacyBackfill(t *testing.T) *backfillFixture {
 	st.orgCAs[orgID] = []*pkistore.CertRecord{{
 		SerialNumber:        "ca1",
 		OrgID:               orgID,
+		Status:              "active",
 		EncryptedPrivateKey: sealedCA,
 	}}
 	st.entries["legacy-v1"] = &store.VaultEntry{
@@ -503,12 +505,126 @@ func TestBackfillOpensECIESWithRotatedOrgCA(t *testing.T) {
 	}
 
 	wrapMgr := keys.NewOrgWrapKeyManager(&memWrapStore{rows: map[string]*keys.OrgWrapKeyRecord{}}, orgKeyMgr)
-	var buf bytes.Buffer
-	if err := NewRunner(st, dekMgr, wrapMgr).Run(ctx, Options{DryRun: false, Confirm: true}, true, &buf); err != nil {
+
+	t.Run("default skips historical CA", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		if err := NewRunner(st, dekMgr, wrapMgr).Run(ctx, Options{DryRun: true, Errors: &errBuf}, true, &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.String() != "mode=dry-run scanned=1 migrated=0 skipped=1 failed=0\n" {
+			t.Fatalf("default report = %q", out.String())
+		}
+		if !bytes.Contains(errBuf.Bytes(), []byte("--include-historical-ca")) {
+			t.Fatalf("stderr = %q, want --include-historical-ca", errBuf.String())
+		}
+	})
+
+	t.Run("include historical CA migrates", func(t *testing.T) {
+		var buf bytes.Buffer
+		if err := NewRunner(st, dekMgr, wrapMgr).Run(ctx, Options{
+			DryRun: false, Confirm: true, IncludeHistoricalCA: true,
+		}, true, &buf); err != nil {
+			t.Fatal(err)
+		}
+		if buf.String() != "mode=commit scanned=1 migrated=1 skipped=0 failed=0\n" {
+			t.Fatalf("report = %q", buf.String())
+		}
+	})
+}
+
+func TestBackfillMemberWrapRequiresIncludeHistoricalCA(t *testing.T) {
+	_, orgKeyMgr, dekMgr, _, _, _, err := testutil.SetupTestKMSStack(testutil.TestRootKeyHex)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if buf.String() != "mode=commit scanned=1 migrated=1 skipped=0 failed=0\n" {
-		t.Fatalf("report = %q", buf.String())
+	ctx := context.Background()
+	orgID := "org-bf-wrap"
+	scopeID := "scope-bf-wrap"
+
+	oldCA, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newCA, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldBytes := crypto.MarshalECPrivateKey(oldCA)
+	newBytes := crypto.MarshalECPrivateKey(newCA)
+	memberBytes := crypto.MarshalECPrivateKey(member)
+	t.Cleanup(func() {
+		crypto.ZeroizeBytes(oldBytes)
+		crypto.ZeroizeBytes(newBytes)
+		crypto.ZeroizeBytes(memberBytes)
+	})
+	sealedNew, err := dekMgr.EncryptOrgScoped(orgID, newBytes, []byte("org-ca-key:"+orgID+":ca-new"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealedMember, err := dekMgr.EncryptOrgScoped(orgID, memberBytes, []byte(keys.MemberKeyAAD(orgID, "mem-1")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eph, wrapped, err := crypto.WrapKeyForMember(&member.PublicKey, oldBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dek, keyVersionID, err := dekMgr.GetOrCreateDEK(ctx, orgID, scopeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer crypto.ZeroizeBytes(dek)
+	ecies, err := crypto.ECIESEncrypt(&oldCA.PublicKey, []byte("cross-member"), "envsync-ecies-v1", orgID, []byte(orgID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyKMS, err := crypto.Encrypt(dek, ecies, []byte("env:"+orgID+":"+scopeID+":LEGACY"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st := newMemBackfillStore()
+	st.orgCAs[orgID] = []*pkistore.CertRecord{
+		{SerialNumber: "ca-new", OrgID: orgID, Status: "active", EncryptedPrivateKey: sealedNew},
+	}
+	st.certs["mem-1"] = &pkistore.CertRecord{
+		SerialNumber: "mem-1", OrgID: orgID, CertType: "member", Status: "active",
+		EncryptedPrivateKey: sealedMember,
+	}
+	st.wraps = []*keys.OrgCAWrapRecord{{
+		OrgID: orgID, MemberID: "member-1", CertSerial: "mem-1",
+		EphemeralPub: eph, WrappedKey: wrapped,
+	}}
+	st.entries["legacy-v1"] = &store.VaultEntry{
+		OrgID: orgID, ScopeID: scopeID, EntryType: "env", Key: "LEGACY",
+		EncryptedValue: legacyKMS, KeyVersionID: keyVersionID, Version: 1,
+	}
+	wrapMgr := keys.NewOrgWrapKeyManager(&memWrapStore{rows: map[string]*keys.OrgWrapKeyRecord{}}, orgKeyMgr)
+
+	var out, errBuf bytes.Buffer
+	if err := NewRunner(st, dekMgr, wrapMgr).Run(ctx, Options{DryRun: true, Errors: &errBuf}, true, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "mode=dry-run scanned=1 migrated=0 skipped=1 failed=0\n" {
+		t.Fatalf("default report = %q", out.String())
+	}
+	if !bytes.Contains(errBuf.Bytes(), []byte("--include-historical-ca")) {
+		t.Fatalf("stderr = %q, want --include-historical-ca", errBuf.String())
+	}
+
+	out.Reset()
+	if err := NewRunner(st, dekMgr, wrapMgr).Run(ctx, Options{
+		DryRun: false, Confirm: true, IncludeHistoricalCA: true,
+	}, true, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "mode=commit scanned=1 migrated=1 skipped=0 failed=0\n" {
+		t.Fatalf("include-historical-ca report = %q", out.String())
 	}
 }
 

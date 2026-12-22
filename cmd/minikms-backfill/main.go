@@ -31,13 +31,12 @@ func handle(err error, stderr io.Writer) int {
 }
 
 func execute(args []string, stdout, stderr io.Writer) error {
-	dryRun, confirm, err := parseFlags(args, stderr)
+	opts, err := parseFlags(args, stderr)
 	if err != nil {
 		return err
 	}
 
 	hybridOn := os.Getenv("MINIKMS_HYBRID_KEM_MODE") == "on"
-	opts := backfill.Options{DryRun: dryRun, Confirm: confirm}
 	if err := backfill.Validate(opts, hybridOn); err != nil {
 		return err
 	}
@@ -72,26 +71,28 @@ func execute(args []string, stdout, stderr io.Writer) error {
 	return backfill.NewRunner(pgStore, dekMgr, wrapMgr).Run(ctx, opts, hybridOn, stdout)
 }
 
-func parseFlags(args []string, stderr io.Writer) (dryRun bool, confirm bool, err error) {
+func parseFlags(args []string, stderr io.Writer) (backfill.Options, error) {
 	fs := flag.NewFlagSet("minikms-backfill", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dry := fs.Bool("dry-run", true, "decrypt-only validation without writing (default true; set --dry-run=false with --confirm to commit)")
 	ok := fs.Bool("confirm", false, "required with --dry-run=false to commit the backfill")
+	hist := fs.Bool("include-historical-ca", false, "open rows sealed to a historical Org CA or another member's wrap and move them to the org-wide MKHW boundary (default false)")
 	fs.Usage = func() {
 		out := fs.Output()
-		_, _ = fmt.Fprintf(out, "usage: minikms-backfill [--dry-run=false --confirm]\n\n")
+		_, _ = fmt.Fprintf(out, "usage: minikms-backfill [--dry-run=false --confirm] [--include-historical-ca]\n\n")
 		_, _ = fmt.Fprintf(out, "Rewrites the latest live vault entry of each key from P-384 ECIES layer 2 to MKHW (X-Wing).\n")
 		_, _ = fmt.Fprintf(out, "Requires MINIKMS_HYBRID_KEM_MODE=on. Already-hybrid latest versions are skipped.\n")
+		_, _ = fmt.Fprintf(out, "By default only the active durable Org CA is used. Pass --include-historical-ca to recover rows sealed to a pre-rotation CA or a cross-member wrap.\n")
 		_, _ = fmt.Fprintf(out, "Root key: MINIKMS_ROOT_KEY_FILE or MINIKMS_ROOT_KEY.\n")
 		_, _ = fmt.Fprintf(out, "Database: MINIKMS_DB_URL\n")
 		_, _ = fmt.Fprintf(out, "HKDF salt: MINIKMS_HKDF_SALT when the server sets it\n\n")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
-		return false, false, err
+		return backfill.Options{}, err
 	}
 	if fs.NArg() != 0 {
-		return false, false, fmt.Errorf("unexpected arguments")
+		return backfill.Options{}, fmt.Errorf("unexpected arguments")
 	}
-	return *dry, *ok, nil
+	return backfill.Options{DryRun: *dry, Confirm: *ok, IncludeHistoricalCA: *hist}, nil
 }

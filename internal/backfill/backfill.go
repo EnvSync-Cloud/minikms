@@ -24,6 +24,10 @@ const createdBy = "minikms-backfill"
 type Options struct {
 	DryRun  bool
 	Confirm bool
+	// IncludeHistoricalCA opens rows sealed to a pre-rotation Org CA or to
+	// another member's wrap and republishes them under the org-wide MKHW
+	// boundary. The default is false: only the active durable Org CA is used.
+	IncludeHistoricalCA bool
 	// Errors receives per-entry failure lines. Nil discards them.
 	Errors io.Writer
 }
@@ -103,9 +107,15 @@ func (r *Runner) Run(ctx context.Context, opts Options, hybridWrites bool, out i
 
 	for _, entry := range entries {
 		rep.Scanned++
-		if err := r.migrateOne(ctx, entry, opts.DryRun); err != nil {
+		if err := r.migrateOne(ctx, entry, opts); err != nil {
 			if errors.Is(err, errAlreadyHybrid) || errors.Is(err, store.ErrVaultSourceNotCurrent) {
 				rep.Skipped++
+				continue
+			}
+			if errors.Is(err, errHistoricalCA) {
+				rep.Skipped++
+				_, _ = fmt.Fprintf(errOut, "%s/%s/%s/%s/%d: %v\n",
+					entry.OrgID, entry.ScopeID, entry.EntryType, entry.Key, entry.Version, err)
 				continue
 			}
 			rep.Failed++
@@ -127,7 +137,9 @@ func (r *Runner) Run(ctx context.Context, opts Options, hybridWrites bool, out i
 
 var errAlreadyHybrid = errors.New("already hybrid")
 
-func (r *Runner) migrateOne(ctx context.Context, entry *store.VaultEntry, dryRun bool) error {
+var errHistoricalCA = errors.New("sealed to a historical org CA or member wrap; pass --include-historical-ca to move it to the org-wide MKHW boundary")
+
+func (r *Runner) migrateOne(ctx context.Context, entry *store.VaultEntry, opts Options) error {
 	if entry == nil {
 		return fmt.Errorf("vault entry is required")
 	}
@@ -145,13 +157,13 @@ func (r *Runner) migrateOne(ctx context.Context, entry *store.VaultEntry, dryRun
 		return errAlreadyHybrid
 	}
 
-	plain, err := r.openECIES(ctx, entry.OrgID, layer2)
+	plain, err := r.openECIES(ctx, entry.OrgID, layer2, opts.IncludeHistoricalCA)
 	if err != nil {
 		return err
 	}
 	defer crypto.ZeroizeBytes(plain)
 
-	if dryRun {
+	if opts.DryRun {
 		return nil
 	}
 
@@ -172,7 +184,52 @@ func (r *Runner) migrateOne(ctx context.Context, entry *store.VaultEntry, dryRun
 	})
 }
 
-func (r *Runner) openECIES(ctx context.Context, orgID string, blob []byte) ([]byte, error) {
+func (r *Runner) openECIES(ctx context.Context, orgID string, blob []byte, includeHistoricalCA bool) ([]byte, error) {
+	if includeHistoricalCA {
+		return r.openECIESHistorical(ctx, orgID, blob)
+	}
+	return r.openECIESActiveCA(ctx, orgID, blob)
+}
+
+func (r *Runner) openECIESActiveCA(ctx context.Context, orgID string, blob []byte) ([]byte, error) {
+	cas, err := r.store.ListOrgIntermediateCAs(ctx, orgID)
+	if err != nil {
+		return nil, err
+	}
+	var first error
+	hasHistorical := false
+	for _, rec := range cas {
+		if rec == nil {
+			continue
+		}
+		if rec.Status != "active" {
+			if len(rec.EncryptedPrivateKey) > 0 {
+				hasHistorical = true
+			}
+			continue
+		}
+		plain, openErr := r.decryptECIESWithCA(orgID, rec, blob)
+		if openErr == nil {
+			return plain, nil
+		}
+		if first == nil {
+			first = openErr
+		}
+	}
+	wraps, err := r.store.GetOrgCAWraps(ctx, orgID)
+	if err != nil {
+		return nil, err
+	}
+	if hasHistorical || len(wraps) > 0 {
+		return nil, errHistoricalCA
+	}
+	if first != nil {
+		return nil, first
+	}
+	return nil, fmt.Errorf("durable org CA private key is not available")
+}
+
+func (r *Runner) openECIESHistorical(ctx context.Context, orgID string, blob []byte) ([]byte, error) {
 	var first error
 	wraps, err := r.store.GetOrgCAWraps(ctx, orgID)
 	if err != nil {

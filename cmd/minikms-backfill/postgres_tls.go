@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net/url"
@@ -103,7 +104,7 @@ func keywordSSLModeKeys(s string) ([]string, error) {
 					end++
 				}
 			}
-			if end == len(s) {
+			if end >= len(s) {
 				return nil, errors.New("unterminated quoted string in connection info string")
 			}
 			if end+1 >= len(s) {
@@ -123,25 +124,89 @@ func keywordSSLModeKeys(s string) ([]string, error) {
 }
 
 func sslModeFromPool(cfg *pgxpool.Config) string {
-	tlsCfg := cfg.ConnConfig.TLSConfig
-	if tlsCfg == nil {
-		for _, fb := range cfg.ConnConfig.Fallbacks {
-			if fb != nil && fb.TLSConfig != nil {
-				return "allow"
-			}
+	type endpoint struct {
+		host string
+		tls  *tls.Config
+	}
+	eps := []endpoint{{host: cfg.ConnConfig.Host, tls: cfg.ConnConfig.TLSConfig}}
+	for _, fb := range cfg.ConnConfig.Fallbacks {
+		if fb == nil {
+			continue
 		}
+		eps = append(eps, endpoint{host: fb.Host, tls: fb.TLSConfig})
+	}
+
+	var tcpModes []string
+	for _, ep := range eps {
+		if isUnixSocketHost(ep.host) {
+			continue
+		}
+		tcpModes = append(tcpModes, tlsConfigMode(ep.tls))
+	}
+	return combineTCPModes(tcpModes)
+}
+
+func isUnixSocketHost(host string) bool {
+	if strings.HasPrefix(host, "/") {
+		return true
+	}
+	if len(host) >= 3 && host[0] >= 'A' && host[0] <= 'Z' && host[1] == ':' && host[2] == '\\' {
+		return true
+	}
+	return false
+}
+
+func tlsConfigMode(tlsCfg *tls.Config) string {
+	if tlsCfg == nil {
 		return "disable"
 	}
 	if tlsCfg.VerifyPeerCertificate != nil {
 		return "verify-ca"
 	}
 	if tlsCfg.InsecureSkipVerify {
-		for _, fb := range cfg.ConnConfig.Fallbacks {
-			if fb != nil && fb.TLSConfig == nil {
-				return "prefer"
-			}
-		}
 		return "require"
 	}
 	return "verify-full"
+}
+
+func combineTCPModes(modes []string) string {
+	if len(modes) == 0 {
+		return "disable"
+	}
+	hasDisable := false
+	hasInsecure := false
+	hasVerifyCA := false
+	hasVerifyFull := false
+	for _, m := range modes {
+		switch m {
+		case "disable":
+			hasDisable = true
+		case "require":
+			hasInsecure = true
+		case "verify-ca":
+			hasVerifyCA = true
+		default:
+			hasVerifyFull = true
+		}
+	}
+	hasTLS := hasInsecure || hasVerifyCA || hasVerifyFull
+	if hasDisable && hasTLS {
+		if hasInsecure {
+			return "prefer"
+		}
+		return "allow"
+	}
+	if hasInsecure {
+		return "require"
+	}
+	if hasVerifyCA && !hasVerifyFull {
+		return "verify-ca"
+	}
+	if hasVerifyFull && !hasVerifyCA {
+		return "verify-full"
+	}
+	if hasVerifyCA {
+		return "verify-ca"
+	}
+	return "disable"
 }

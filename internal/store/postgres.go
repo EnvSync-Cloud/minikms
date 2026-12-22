@@ -1055,7 +1055,9 @@ func (s *PostgresStore) SoftDeleteVaultEntry(ctx context.Context, orgID, scopeID
 }
 
 // DestroyVaultEntry permanently deletes vault entry versions.
-// If version is 0, destroys all versions.
+// If version is 0, destroys all versions. When envTypeID is omitted, a
+// version-specific destroy also destroys rows recorded in
+// vault_entry_dedup_map as reassigned from that original version.
 func (s *PostgresStore) DestroyVaultEntry(ctx context.Context, orgID, scopeID, entryType, key string, envTypeID *string, version int) (int, error) {
 	var result int64
 	var err error
@@ -1090,13 +1092,32 @@ func (s *PostgresStore) DestroyVaultEntry(ctx context.Context, orgID, scopeID, e
 			result = tag.RowsAffected()
 			err = e
 		} else {
-			tag, e := s.pool.Exec(ctx,
+			tx, e := s.pool.Begin(ctx)
+			if e != nil {
+				return 0, e
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			tag, e := tx.Exec(ctx,
 				`UPDATE vault_entries SET destroyed = TRUE, encrypted_value = '\x00'
-				 WHERE org_id = $1 AND scope_id = $2 AND entry_type = $3 AND key = $4 AND env_type_id IS NULL AND version = $5
-				   AND destroyed = FALSE`,
+				 WHERE org_id = $1 AND scope_id = $2 AND entry_type = $3 AND key = $4
+				   AND env_type_id IS NULL AND destroyed = FALSE
+				   AND (
+				     version = $5
+				     OR version IN (
+				       SELECT reassigned_version FROM vault_entry_dedup_map
+				       WHERE org_id = $1 AND scope_id = $2 AND entry_type = $3 AND key = $4
+				         AND original_version = $5
+				     )
+				   )`,
 				orgID, scopeID, entryType, key, version)
 			result = tag.RowsAffected()
 			err = e
+			if err != nil {
+				return 0, err
+			}
+			if err = tx.Commit(ctx); err != nil {
+				return 0, err
+			}
 		}
 	}
 

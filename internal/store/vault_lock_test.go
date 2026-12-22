@@ -32,6 +32,11 @@ func TestMigration010VaultUniqueNulls(t *testing.T) {
 	if !bytes.Contains(b, []byte("keep_rank")) || !bytes.Contains(b, []byte("deleted_at")) {
 		t.Fatal("migration 010 missing non-destructive duplicate reconciliation")
 	}
+	if !bytes.Contains(b, []byte("vault_entry_dedup_map")) ||
+		!bytes.Contains(b, []byte("original_version")) ||
+		!bytes.Contains(b, []byte("reassigned_version")) {
+		t.Fatal("migration 010 missing vault_entry_dedup_map for Destroy of renumbered NULL-env duplicates")
+	}
 	b2, err := os.ReadFile(filepath.Join("..", "..", "migrations", "002_vault_storage.sql"))
 	if err != nil {
 		t.Fatal(err)
