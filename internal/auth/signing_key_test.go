@@ -36,7 +36,7 @@ func TestLoadSessionSigningKey_PKCS8ValueAndFile(t *testing.T) {
 		t.Fatalf("LoadSessionSigningKey(file): %v", err)
 	}
 
-	if fromValue.D.Cmp(original.D) != 0 || fromFile.D.Cmp(original.D) != 0 {
+	if !fromValue.Equal(original) || !fromFile.Equal(original) {
 		t.Fatal("loaded keys do not match the configured private key")
 	}
 }
@@ -56,7 +56,7 @@ func TestLoadSessionSigningKey_SEC1(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadSessionSigningKey: %v", err)
 	}
-	if loaded.D.Cmp(original.D) != 0 {
+	if !loaded.Equal(original) {
 		t.Fatal("loaded key does not match the configured private key")
 	}
 }

@@ -574,7 +574,7 @@ func TestPKIAdapter_IssueMemberCertFromCSR(t *testing.T) {
 		t.Fatal(err)
 	}
 	pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
-	if !ok || pub.X.Cmp(key.X) != 0 || pub.Y.Cmp(key.Y) != 0 {
+	if !ok || !pub.Equal(&key.PublicKey) {
 		t.Fatal("certificate public key does not match the request")
 	}
 	if pki.ExtractOIDValue(cert, pki.OIDMemberID) != "member-csr" || pki.ExtractOIDValue(cert, pki.OIDOrgID) != "org-pki-csr" || pki.ExtractOIDValue(cert, pki.OIDRole) != "admin" {

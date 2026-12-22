@@ -13,8 +13,8 @@ import (
 )
 
 var (
-	ErrOrgCAWrapNotFound = errors.New("Org CA wrap not found")
-	ErrOrgCAWrapRevoked  = errors.New("Org CA wrap revoked")
+	ErrOrgCAWrapNotFound = errors.New("org CA wrap not found")
+	ErrOrgCAWrapRevoked  = errors.New("org CA wrap revoked")
 )
 
 // OrgCAWrapRecord represents a per-member wrapped Org CA private key.
@@ -39,8 +39,8 @@ type OrgCAWrapStore interface {
 
 // OrgCAWrapManager manages per-member wrapping of Org CA private keys.
 type OrgCAWrapManager struct {
-	store   OrgCAWrapStore
-	hybrid  bool
+	store  OrgCAWrapStore
+	hybrid bool
 }
 
 // NewOrgCAWrapManager creates a new OrgCAWrapManager.

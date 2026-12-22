@@ -153,8 +153,8 @@ func TestWrapUnwrapOrgCA_P256(t *testing.T) {
 		t.Fatalf("UnwrapOrgCA: %v", err)
 	}
 
-	if recovered.D.Cmp(orgCAKey.D) != 0 {
-		t.Error("recovered key D does not match original")
+	if !recovered.Equal(orgCAKey) {
+		t.Error("recovered key does not match original")
 	}
 }
 
@@ -186,7 +186,7 @@ func TestRewrapOrgCAForNewMember(t *testing.T) {
 		t.Fatalf("UnwrapOrgCA for new member: %v", err)
 	}
 
-	if recovered.D.Cmp(orgCAKey.D) != 0 {
+	if !recovered.Equal(orgCAKey) {
 		t.Error("new member recovered key does not match original Org CA key")
 	}
 }
@@ -367,7 +367,7 @@ func TestRewrapOrgCA_PreviousRevoked(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UnwrapOrgCA (member-2 rewrap): %v", err)
 	}
-	if recovered.D.Cmp(orgCAKey.D) != 0 {
+	if !recovered.Equal(orgCAKey) {
 		t.Error("rewrapped key does not match original")
 	}
 }
@@ -395,7 +395,7 @@ func TestParseMemberCertPublicKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseMemberCertPublicKey: %v", err)
 	}
-	if pub.X.Cmp(key.PublicKey.X) != 0 || pub.Y.Cmp(key.PublicKey.Y) != 0 {
+	if !pub.Equal(&key.PublicKey) {
 		t.Error("parsed public key does not match original")
 	}
 }
@@ -452,14 +452,14 @@ func TestOrgCAWrap_HybridAndLegacy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.D.Cmp(orgCAKey.D) != 0 {
+	if !got.Equal(orgCAKey) {
 		t.Fatal("hybrid unwrap mismatch")
 	}
 	got, err = mgr.UnwrapOrgCA(ctx, "org-h", "legacy", legacyMember)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.D.Cmp(orgCAKey.D) != 0 {
+	if !got.Equal(orgCAKey) {
 		t.Fatal("legacy unwrap under hybrid manager mismatch")
 	}
 }

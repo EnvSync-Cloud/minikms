@@ -182,14 +182,8 @@ func TestMarshalUnmarshalECPrivateKey_P256(t *testing.T) {
 		t.Fatalf("UnmarshalECPrivateKey failed: %v", err)
 	}
 
-	if recovered.D.Cmp(key.D) != 0 {
-		t.Fatal("recovered key D doesn't match")
-	}
-	if recovered.PublicKey.X.Cmp(key.PublicKey.X) != 0 {
-		t.Fatal("recovered key X doesn't match")
-	}
-	if recovered.PublicKey.Y.Cmp(key.PublicKey.Y) != 0 {
-		t.Fatal("recovered key Y doesn't match")
+	if !recovered.Equal(key) {
+		t.Fatal("recovered key doesn't match")
 	}
 }
 
@@ -205,11 +199,8 @@ func TestMarshalUnmarshalECPrivateKey_P384(t *testing.T) {
 		t.Fatalf("UnmarshalECPrivateKey failed: %v", err)
 	}
 
-	if recovered.D.Cmp(key.D) != 0 {
-		t.Fatal("recovered key D doesn't match")
-	}
-	if recovered.PublicKey.X.Cmp(key.PublicKey.X) != 0 {
-		t.Fatal("recovered key X doesn't match")
+	if !recovered.Equal(key) {
+		t.Fatal("recovered key doesn't match")
 	}
 }
 

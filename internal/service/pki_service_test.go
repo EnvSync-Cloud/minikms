@@ -122,7 +122,7 @@ func TestPKIService_OrgBootstrapEscrowRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UnmarshalECPrivateKey: %v", err)
 	}
-	if recoveredKey.D.Cmp(orgCAKey.D) != 0 {
+	if !recoveredKey.Equal(orgCAKey) {
 		t.Fatal("recovered Org CA key does not match the bootstrap key")
 	}
 	if newSet.ID == set.ID {
@@ -996,7 +996,7 @@ func TestCreateOrgCAFull_SharedAcrossReplicas(t *testing.T) {
 	if loaded.SerialHex != created.SerialHex {
 		t.Fatalf("replica created a different Org CA: got %s want %s", loaded.SerialHex, created.SerialHex)
 	}
-	if loadedCert.SerialNumber.Text(16) != created.SerialHex || loadedKey.D.Cmp(createdKey.D) != 0 {
+	if loadedCert.SerialNumber.Text(16) != created.SerialHex || !loadedKey.Equal(createdKey) {
 		t.Fatal("replica did not load the shared Org CA certificate and key")
 	}
 }
