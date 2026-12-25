@@ -14,14 +14,15 @@ const (
 
 // Principal is the caller established by a validated session token.
 type Principal struct {
-	TenantID string // JWT org_id or org
-	ActorID  string // JWT subject, or the forwarded proof subject when Kind is user
-	Role     string // JWT role; empty is not an org admin
-	Kind     string // KindUser when a forwarded proof was accepted
-	JKT      string // thumbprint of the accepted proof key
-	Scopes   []string
-	AppID    string // machine tokens are limited to this app
-	EnvID    string // machine tokens are limited to this environment when set
+	TenantID   string // JWT org_id or org
+	ActorID    string // JWT subject, or the forwarded proof subject when Kind is user
+	Role       string // JWT role; empty is not an org admin
+	Kind       string // KindUser when a forwarded proof was accepted
+	JKT        string // thumbprint of the accepted proof key
+	Scopes     []string
+	AppID      string // machine tokens are limited to this app
+	EnvID      string // machine tokens are limited to this environment when set
+	CertSerial string // member certificate serial from the session JWT
 }
 
 type principalContextKey struct{}
