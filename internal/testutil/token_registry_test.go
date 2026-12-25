@@ -10,6 +10,33 @@ import (
 	"github.com/envsync-cloud/minikms/internal/pkistore"
 )
 
+func TestMockPolicyStore_PersistAndRetainIsVisibleToRegistry(t *testing.T) {
+	ctx := context.Background()
+	reg := NewMockTokenRegistry()
+	policy := NewMockPolicyStore()
+	policy.BindTokenRegistry(reg)
+
+	entry := &auth.TokenEntry{
+		JTI:         "jti-1",
+		SubjectHash: "subject-1",
+		JWTHash:     "hash-1",
+		IssuedAt:    time.Now(),
+		ExpiresAt:   time.Now().Add(time.Hour),
+		CertSerial:  "serial-1",
+		Scopes:      []string{"vault:read"},
+	}
+	if err := policy.PersistAndRetainMachineSession(ctx, "org-1", "subject-1", entry, 2, nil); err != nil {
+		t.Fatalf("PersistAndRetain: %v", err)
+	}
+	got, err := reg.GetToken(ctx, "jti-1")
+	if err != nil || got == nil {
+		t.Fatalf("GetToken = %+v err=%v", got, err)
+	}
+	if got.JWTHash != "hash-1" || got.Revoked {
+		t.Fatalf("registry entry = %+v", got)
+	}
+}
+
 func TestMockTokenRegistry_GetTokenReadsCertificateStatus(t *testing.T) {
 	ctx := context.Background()
 	reg := NewMockTokenRegistry()

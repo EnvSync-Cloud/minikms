@@ -18,6 +18,24 @@ func TestMachineSessionAdvisoryLockSQL(t *testing.T) {
 	if !strings.Contains(revokeTokensBySubjectKeepNewestSQL, "FROM live WHERE jti = $3") {
 		t.Fatal("keepNewest SQL must keep keepJTI only when it is live")
 	}
+	if !strings.Contains(revokeTokensBySubjectKeepNewestSQL, "clock_timestamp()") {
+		t.Fatal("keepNewest live set must use current database time after the lock wait")
+	}
+	if !strings.Contains(revokeTokensBySubjectKeepNewestSQL, "c.expires_at") {
+		t.Fatal("keepNewest live set must exclude expired backing certificates")
+	}
+	if strings.Contains(revokeTokensBySubjectKeepNewestSQL, "expires_at > NOW()") {
+		t.Fatal("keepNewest live set still uses transaction-start NOW()")
+	}
+	if !strings.Contains(machineSessionReplacementLiveSQL, "clock_timestamp()") {
+		t.Fatal("replacement liveness check must use current database time")
+	}
+	if !strings.Contains(machineSessionReplacementLiveSQL, "c.expires_at") {
+		t.Fatal("replacement liveness check must reject an expired backing certificate")
+	}
+	if strings.Contains(machineSessionReplacementLiveSQL, "NOW()") {
+		t.Fatal("replacement liveness check still uses transaction-start NOW()")
+	}
 }
 
 func TestVaultAdvisoryLockSQL(t *testing.T) {

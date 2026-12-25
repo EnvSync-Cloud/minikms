@@ -56,7 +56,9 @@ const insertTokenRegistrySQL = `INSERT INTO token_registry (jti, subject_hash, j
 
 // revokeTokensBySubjectKeepNewestSQL keeps at most $4 live tokens for a
 // subject. $3 (keepJTI) occupies a slot only when it is currently live, so a
-// revoked keepJTI cannot displace newer sessions.
+// revoked keepJTI cannot displace newer sessions. Liveness uses
+// clock_timestamp() so a replacement that expired while waiting on the
+// subject advisory lock is not treated as live (NOW() is transaction start).
 const revokeTokensBySubjectKeepNewestSQL = `WITH live AS (
 			SELECT t.jti, t.issued_at
 			FROM token_registry AS t
@@ -64,7 +66,9 @@ const revokeTokensBySubjectKeepNewestSQL = `WITH live AS (
 			WHERE c.org_id = $1
 			  AND t.subject_hash = $2
 			  AND t.revoked = FALSE
-			  AND t.expires_at > NOW()
+			  AND t.expires_at > clock_timestamp()
+			  AND c.expires_at > clock_timestamp()
+			  AND c.status = 'active'
 		),
 		keepers AS (
 			SELECT jti FROM live WHERE jti = $3
@@ -91,6 +95,19 @@ const revokeTokensBySubjectExceptSQL = `UPDATE token_registry AS t
 		   AND t.jti <> $3
 		   AND t.revoked = FALSE
 		   AND t.expires_at > NOW()`
+
+// machineSessionReplacementLiveSQL is the post-lock check that the inserted
+// replacement is still usable. clock_timestamp() is wall-clock time; NOW()
+// would still accept a token that expired during pg_advisory_xact_lock.
+// Validation also rejects an expired backing certificate, so that expiry is
+// part of liveness here. No row or revoked=true rolls the transaction back.
+const machineSessionReplacementLiveSQL = `SELECT t.revoked
+		 FROM token_registry t
+		 INNER JOIN certificates c ON c.serial_number = t.cert_serial
+		 WHERE t.jti = $1
+		   AND t.expires_at > clock_timestamp()
+		   AND c.expires_at > clock_timestamp()
+		   AND c.status = 'active'`
 
 func vaultEnvLockKey(envTypeID *string) string {
 	if envTypeID == nil {
@@ -1508,6 +1525,12 @@ func (s *PostgresStore) RevokeTokensBySubjectKeepNewest(ctx context.Context, org
 // in the same transaction (legacy encodings). Any error rolls back the insert
 // and leaves preexisting live tokens unchanged. A successful call never leaves
 // keepJTI revoked.
+//
+// Mixed-version issuers that still call StoreToken do not take this lock, so a
+// base replica can insert a legacy-subject credential after a head sweep.
+// Drain old issuers before treating rotation as complete. A rollback to the
+// previous issuer must separately revoke length-prefixed head credentials;
+// base rotation only targets the released app-only subject hash.
 func (s *PostgresStore) PersistAndRetainMachineSession(ctx context.Context, orgID, subjectHash string, entry *auth.TokenEntry, keep int, extraSubjectHashes []string) error {
 	if orgID == "" || subjectHash == "" || entry == nil || entry.JTI == "" {
 		return fmt.Errorf("machine session persist fields are required")
@@ -1553,11 +1576,9 @@ func (s *PostgresStore) PersistAndRetainMachineSession(ctx context.Context, orgI
 	}
 
 	var revoked bool
-	err = tx.QueryRow(ctx,
-		`SELECT revoked FROM token_registry WHERE jti = $1 AND expires_at > NOW()`,
-		entry.JTI).Scan(&revoked)
+	err = tx.QueryRow(ctx, machineSessionReplacementLiveSQL, entry.JTI).Scan(&revoked)
 	if errors.Is(err, pgx.ErrNoRows) || revoked {
-		return fmt.Errorf("issued machine session was revoked during retention")
+		return fmt.Errorf("issued machine session is no longer live")
 	}
 	if err != nil {
 		return err

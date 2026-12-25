@@ -1239,8 +1239,20 @@ func TestMachineSessionSubject_NoDelimiterCollision(t *testing.T) {
 	if !strings.HasSuffix(envsync, "20:flagsmith-server-key:0:") {
 		t.Fatalf("EnvSync #373 subject = %q, want suffix %q", envsync, "20:flagsmith-server-key:0:")
 	}
-	if hashes := legacyMachineSessionSubjectHashes("org", "app", "prod"); len(hashes) != 2 {
-		t.Fatalf("env-bound legacy hashes = %d, want 2 (delimiter env-bound + app-only)", len(hashes))
+	appOnly := auth.HashSubject(legacyMachineSessionSubject("org", "app", ""))
+	envQualified := auth.HashSubject(legacyMachineSessionSubject("org", "app", "prod"))
+	foreignAppOnly := auth.HashSubject(legacyMachineSessionSubject("org", "app:prod", ""))
+	if envQualified != foreignAppOnly {
+		t.Fatal("expected released encodings to collide for app/prod vs app:prod")
+	}
+	hashes := legacyMachineSessionSubjectHashes("org", "app", "prod")
+	if len(hashes) != 1 || hashes[0] != appOnly {
+		t.Fatalf("env-bound legacy hashes = %v, want only app-only %s", hashes, appOnly)
+	}
+	for _, h := range hashes {
+		if h == envQualified {
+			t.Fatal("env-qualified legacy hash must not be retired; it collides with another app")
+		}
 	}
 	if hashes := legacyMachineSessionSubjectHashes("org", "flagsmith-server-key", ""); len(hashes) != 1 {
 		t.Fatalf("app-only legacy hashes = %d, want 1", len(hashes))
@@ -1274,8 +1286,8 @@ func TestIssueMachineSessionForCaller_RetiresLegacyAppOnlyOnEnvReissue(t *testin
 	if machineSessionValid(t, svc, legacyApp1.SessionToken) {
 		t.Fatal("pre-upgrade app-only token for app-1 remained live after env-bound reissue")
 	}
-	if machineSessionValid(t, svc, legacyEnv.SessionToken) {
-		t.Fatal("legacy delimiter env-bound token for app-1/env-a remained live")
+	if !machineSessionValid(t, svc, legacyEnv.SessionToken) {
+		t.Fatal("env-qualified legacy token was auto-retired; that encoding collides with another app")
 	}
 	if !machineSessionValid(t, svc, legacyApp2.SessionToken) {
 		t.Fatal("unrelated app-2 legacy token was revoked")
@@ -1297,6 +1309,36 @@ func TestIssueMachineSessionForCaller_RetiresLegacyAppOnlyOnEnvReissue(t *testin
 	}
 	if !machineSessionValid(t, svc, envBound.SessionToken) {
 		t.Fatal("new env-bound token is not valid after second issue")
+	}
+}
+
+func TestIssueMachineSessionForCaller_DoesNotRetireForeignAppOnlyLegacy(t *testing.T) {
+	svc, registry, certStore, policyStore := setupTestSessionService(t)
+	storeActiveMemberCert(t, certStore, "org", "abc123")
+	linkMachineSessionStores(registry, policyStore, "org")
+	ctx := context.Background()
+
+	foreign, err := svc.IssueMachineSession(ctx, legacyMachineSessionSubject("org", "app:prod", ""), "org", "abc123", "app:prod", "", []string{"vault:read"})
+	if err != nil {
+		t.Fatalf("foreign app-only: %v", err)
+	}
+	ownAppOnly, err := svc.IssueMachineSession(ctx, legacyMachineSessionSubject("org", "app", ""), "org", "abc123", "app", "", []string{"vault:read"})
+	if err != nil {
+		t.Fatalf("own app-only: %v", err)
+	}
+
+	issued, err := svc.IssueMachineSessionForCaller(machineServicePrincipal("org", "abc123"), "app", "prod", []string{"vault:read"})
+	if err != nil {
+		t.Fatalf("env-bound reissue: %v", err)
+	}
+	if !machineSessionValid(t, svc, foreign.SessionToken) {
+		t.Fatal("pre-upgrade app-only token for app \"app:prod\" was revoked by issuing app \"app\" env \"prod\"")
+	}
+	if machineSessionValid(t, svc, ownAppOnly.SessionToken) {
+		t.Fatal("same app's legacy app-only token remained live")
+	}
+	if !machineSessionValid(t, svc, issued.SessionToken) {
+		t.Fatal("new env-bound token is not valid")
 	}
 }
 

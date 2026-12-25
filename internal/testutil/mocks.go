@@ -694,6 +694,7 @@ type MockPolicyStore struct {
 	mu       sync.RWMutex
 	policies map[string]*OrgSecurityPolicy
 	tokens   map[string][]*auth.TokenEntry // keyed by orgID + subjectHash
+	registry *MockTokenRegistry
 }
 
 // OrgSecurityPolicy mirrors store.OrgSecurityPolicy to avoid circular imports.
@@ -704,6 +705,15 @@ func NewMockPolicyStore() *MockPolicyStore {
 		policies: make(map[string]*OrgSecurityPolicy),
 		tokens:   make(map[string][]*auth.TokenEntry),
 	}
+}
+
+// BindTokenRegistry makes PersistAndRetainMachineSession write the same
+// TokenEntry pointers that MockTokenRegistry.GetToken reads, matching
+// PostgresStore where both paths use token_registry.
+func (m *MockPolicyStore) BindTokenRegistry(reg *MockTokenRegistry) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.registry = reg
 }
 
 func (m *MockPolicyStore) GetOrgSecurityPolicy(_ context.Context, orgID string) (*OrgSecurityPolicy, error) {
@@ -804,9 +814,15 @@ func (m *MockPolicyStore) PersistAndRetainMachineSession(_ context.Context, orgI
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cp := *entry
+	ptr := &cp
 	key := mockScopedTokenKey(orgID, subjectHash)
-	m.tokens[key] = append(m.tokens[key], &cp)
-	if _, err := m.retainNewestLocked(orgID, subjectHash, entry.JTI, keep); err != nil {
+	m.tokens[key] = append(m.tokens[key], ptr)
+	if m.registry != nil {
+		m.registry.mu.Lock()
+		m.registry.tokens[entry.JTI] = ptr
+		m.registry.mu.Unlock()
+	}
+	rollbackInsert := func() {
 		entries := m.tokens[key]
 		out := entries[:0]
 		for _, e := range entries {
@@ -819,6 +835,14 @@ func (m *MockPolicyStore) PersistAndRetainMachineSession(_ context.Context, orgI
 		} else {
 			m.tokens[key] = out
 		}
+		if m.registry != nil {
+			m.registry.mu.Lock()
+			delete(m.registry.tokens, entry.JTI)
+			m.registry.mu.Unlock()
+		}
+	}
+	if _, err := m.retainNewestLocked(orgID, subjectHash, entry.JTI, keep); err != nil {
+		rollbackInsert()
 		return err
 	}
 	now := time.Now()
@@ -831,6 +855,26 @@ func (m *MockPolicyStore) PersistAndRetainMachineSession(_ context.Context, orgI
 				e.Revoked = true
 			}
 		}
+		if m.registry != nil {
+			m.registry.mu.Lock()
+			for _, e := range m.registry.tokens {
+				if e.SubjectHash == h && e.JTI != entry.JTI && !e.Revoked && e.ExpiresAt.After(now) {
+					e.Revoked = true
+				}
+			}
+			m.registry.mu.Unlock()
+		}
+	}
+	live := false
+	for _, e := range m.tokens[key] {
+		if e.JTI == entry.JTI && !e.Revoked && e.ExpiresAt.After(now) {
+			live = true
+			break
+		}
+	}
+	if !live {
+		rollbackInsert()
+		return fmt.Errorf("issued machine session is no longer live")
 	}
 	return nil
 }

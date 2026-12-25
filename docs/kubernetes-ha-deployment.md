@@ -134,6 +134,16 @@ the same durable CA.
 The Deployment uses `maxUnavailable: 0`, `maxSurge: 1`, a five-second pre-stop
 drain, and a PodDisruptionBudget with `minAvailable: 1`.
 
+Machine-session rotation is not a single retirement boundary while mixed
+issuers share PostgreSQL. Head persist+retain takes a per-subject advisory
+lock and revokes the released app-only legacy hash; a still-running base
+replica inserts with `StoreToken` and does not take that lock, so it can mint
+a live legacy credential after a head sweep. Drain every old issuer before
+the final head rotation. A rollback to the previous issuer must separately
+revoke length-prefixed head credentials; base rotation only targets the
+app-only hash. Code cannot close this without rejecting the old insert path,
+which would block mixed rollout and rollback.
+
 ## Validate two-replica behavior
 
 The Docker E2E stack runs two miniKMS containers with identical secrets and

@@ -731,3 +731,96 @@ func TestPostgres_PersistAndRetainMachineSession_RetiresExtraSubjects(t *testing
 		t.Fatalf("new token revoked=%v err=%v", newTok != nil && newTok.Revoked, err)
 	}
 }
+
+func TestPostgres_PersistAndRetainMachineSession_RollsBackExpiredAfterLockWait(t *testing.T) {
+	pg := setupPostgresStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")
+	orgID := "e2e-machine-expiry-" + suffix
+	serial := suffix + "s1"
+	subject := "subject-" + suffix
+	storeE2ECert(t, pg, orgID, serial)
+
+	now := time.Now()
+	jtiA := "A-" + suffix
+	jtiB := "B-" + suffix
+	jtiC := "C-" + suffix
+	storeE2EToken(t, pg, jtiA, subject, serial, now.Add(-2*time.Second))
+	storeE2EToken(t, pg, jtiB, subject, serial, now.Add(-time.Second))
+
+	conn, err := pg.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	defer conn.Release()
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, machineSessionAdvisoryLockSQL, orgID, subject); err != nil {
+		t.Fatalf("hold lock: %v", err)
+	}
+
+	expiresAt := time.Now().Add(time.Second)
+	done := make(chan error, 1)
+	go func() {
+		done <- pg.PersistAndRetainMachineSession(ctx, orgID, subject, &auth.TokenEntry{
+			JTI:         jtiC,
+			SubjectHash: subject,
+			JWTHash:     "hash-" + jtiC,
+			IssuedAt:    time.Now(),
+			ExpiresAt:   expiresAt,
+			CertSerial:  serial,
+			Scopes:      []string{"vault:read"},
+		}, 2, nil)
+	}()
+
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for {
+		var waiters int
+		if err := pg.pool.QueryRow(ctx, `SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`).Scan(&waiters); err != nil {
+			t.Fatalf("pg_locks: %v", err)
+		}
+		if waiters > 0 {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatal("replacement did not wait on the advisory lock")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if wait := time.Until(expiresAt) + 300*time.Millisecond; wait > 0 {
+		time.Sleep(wait)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatalf("release lock: %v", err)
+	}
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expired replacement was committed")
+		}
+	case <-ctx.Done():
+		t.Fatal("PersistAndRetain hung waiting for the subject lock")
+	}
+
+	mustLive := func(jti string) {
+		t.Helper()
+		tok, err := pg.GetToken(ctx, jti)
+		if err != nil || tok == nil || tok.Revoked {
+			t.Fatalf("%s revoked=%v err=%v tok=%v", jti, tok != nil && tok.Revoked, err, tok != nil)
+		}
+	}
+	mustLive(jtiA)
+	mustLive(jtiB)
+	gone, err := pg.GetToken(ctx, jtiC)
+	if err != nil {
+		t.Fatalf("GetToken C: %v", err)
+	}
+	if gone != nil {
+		t.Fatalf("expired replacement remained in token_registry: revoked=%v", gone.Revoked)
+	}
+}

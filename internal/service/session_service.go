@@ -834,11 +834,15 @@ func legacyMachineSessionSubject(orgID, appID, envID string) string {
 // legacyMachineSessionSubjectHashes are pre-upgrade subject hashes to revoke
 // when issuing a length-prefixed workload subject.
 //
-// token_registry does not store env, so a legacy app-only token cannot be
-// tied to one environment. Env-bound reissue therefore revokes every live
-// app-only token for this app in this org. Other apps are not revoked.
-// The previous delimiter encoding of this same (app, env) tuple is also
-// revoked so tokens issued before the encoding change are retired.
+// token_registry stores subject_hash, jwt_hash, expiry, cert_serial, and
+// scopes — not app_id or env_id. An environment-qualified legacy subject
+// (workload:org:app:env) is also the released app-only encoding of a
+// different app whose id is "app:env". Without stored identity metadata
+// those rows cannot be attributed, so retirement is only the unambiguous
+// released app-only encoding for this app (workload:org:app). Env-bound
+// reissue still revokes every live app-only token for this app in this org.
+// Environment-qualified legacy tokens stay live until they expire or an
+// operator revokes them by JTI or by that subject hash.
 func legacyMachineSessionSubjectHashes(orgID, appID, envID string) []string {
 	current := auth.HashSubject(machineSessionSubject(orgID, appID, envID))
 	seen := map[string]struct{}{current: {}}
@@ -851,10 +855,9 @@ func legacyMachineSessionSubjectHashes(orgID, appID, envID string) []string {
 		seen[h] = struct{}{}
 		hashes = append(hashes, h)
 	}
-	add(legacyMachineSessionSubject(orgID, appID, envID))
-	if envID != "" {
-		add(legacyMachineSessionSubject(orgID, appID, ""))
-	}
+	// Always this app's released app-only encoding. Never the env-qualified
+	// delimiter form: it collides with another app's app-only subject.
+	add(legacyMachineSessionSubject(orgID, appID, ""))
 	return hashes
 }
 
@@ -903,6 +906,11 @@ func (s *SessionService) requireActiveBackingCert(ctx context.Context, serial st
 // IssueMachineSessionForCaller mints a workload session for the authenticated
 // service principal. Member and user sessions cannot issue one. Identity and
 // certificate serial come from the caller, not from the request.
+//
+// Mixed-version issuers that share PostgreSQL are not a single retirement
+// boundary: drain old issuers before the final head rotation, and revoke
+// length-prefixed credentials separately after rollback. See
+// store.PostgresStore.PersistAndRetainMachineSession.
 func (s *SessionService) IssueMachineSessionForCaller(ctx context.Context, appID, envID string, scopes []string) (*CreateSessionResponse, error) {
 	principal, err := requirePrincipal(ctx)
 	if err != nil {
