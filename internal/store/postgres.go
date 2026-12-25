@@ -1443,3 +1443,51 @@ func (s *PostgresStore) RevokeTokensBySubjectExcept(ctx context.Context, orgID, 
 	}
 	return int(tag.RowsAffected()), nil
 }
+
+// RevokeTokensBySubjectKeepNewest revokes unexpired tokens for a subject in one
+// org until at most keep live tokens remain. keepJTI is always retained.
+// Oldest live tokens are revoked first. keep <= 1 keeps only keepJTI.
+func (s *PostgresStore) RevokeTokensBySubjectKeepNewest(ctx context.Context, orgID, subjectHash, keepJTI string, keep int) (int, error) {
+	if keep < 1 {
+		keep = 1
+	}
+	if keep == 1 {
+		return s.RevokeTokensBySubjectExcept(ctx, orgID, subjectHash, keepJTI)
+	}
+	if keepJTI == "" {
+		return 0, fmt.Errorf("keep_jti is required")
+	}
+	if orgID == "" || subjectHash == "" {
+		return 0, fmt.Errorf("org_id and subject_hash are required")
+	}
+	tag, err := s.pool.Exec(ctx,
+		`WITH live AS (
+			SELECT t.jti, t.issued_at
+			FROM token_registry AS t
+			INNER JOIN certificates AS c ON c.serial_number = t.cert_serial
+			WHERE c.org_id = $1
+			  AND t.subject_hash = $2
+			  AND t.revoked = FALSE
+			  AND t.expires_at > NOW()
+		),
+		keepers AS (
+			SELECT $3::text AS jti
+			UNION
+			SELECT jti FROM (
+				SELECT jti
+				FROM live
+				WHERE jti <> $3
+				ORDER BY issued_at DESC, jti DESC
+				LIMIT $4
+			) newest_others
+		)
+		UPDATE token_registry AS t
+		SET revoked = TRUE
+		WHERE t.jti IN (SELECT live.jti FROM live)
+		  AND NOT EXISTS (SELECT 1 FROM keepers k WHERE k.jti = t.jti)`,
+		orgID, subjectHash, keepJTI, keep-1)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
+}

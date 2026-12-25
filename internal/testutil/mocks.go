@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -749,6 +750,50 @@ func (m *MockPolicyStore) RevokeTokensBySubjectExcept(_ context.Context, orgID, 
 			e.Revoked = true
 			count++
 		}
+	}
+	return count, nil
+}
+
+func (m *MockPolicyStore) RevokeTokensBySubjectKeepNewest(_ context.Context, orgID, subjectHash, keepJTI string, keep int) (int, error) {
+	if keep < 1 {
+		keep = 1
+	}
+	if keep == 1 {
+		return m.RevokeTokensBySubjectExcept(context.Background(), orgID, subjectHash, keepJTI)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	var live []*auth.TokenEntry
+	for _, e := range m.tokens[mockScopedTokenKey(orgID, subjectHash)] {
+		if e.Revoked || !e.ExpiresAt.After(now) {
+			continue
+		}
+		live = append(live, e)
+	}
+	sort.SliceStable(live, func(i, j int) bool {
+		if live[i].IssuedAt.Equal(live[j].IssuedAt) {
+			return live[i].JTI > live[j].JTI
+		}
+		return live[i].IssuedAt.After(live[j].IssuedAt)
+	})
+	keepers := map[string]struct{}{keepJTI: {}}
+	for _, e := range live {
+		if e.JTI == keepJTI {
+			continue
+		}
+		if len(keepers) >= keep {
+			break
+		}
+		keepers[e.JTI] = struct{}{}
+	}
+	count := 0
+	for _, e := range live {
+		if _, ok := keepers[e.JTI]; ok {
+			continue
+		}
+		e.Revoked = true
+		count++
 	}
 	return count, nil
 }

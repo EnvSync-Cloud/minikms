@@ -458,7 +458,7 @@ func TestPostgres_TokenCertificateStatus(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RevokeCertificate: %v", err)
 	}
-	liveTok, err := pg.GetToken(ctx, jtiLive)
+	liveTok, err = pg.GetToken(ctx, jtiLive)
 	if err != nil || liveTok == nil || !liveTok.Revoked || liveTok.CertStatus != "revoked" {
 		t.Fatalf("session after RevokeCertificate revoked=%v status=%q err=%v", liveTok != nil && liveTok.Revoked, liveTokCertStatus(liveTok), err)
 	}

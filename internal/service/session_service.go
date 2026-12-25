@@ -38,6 +38,11 @@ type SessionPolicyStore interface {
 	// RevokeTokensBySubjectExcept revokes unexpired tokens for subjectHash in
 	// orgID except keepJTI. An empty keepJTI revokes the full subject set.
 	RevokeTokensBySubjectExcept(ctx context.Context, orgID, subjectHash, keepJTI string) (int, error)
+	// RevokeTokensBySubjectKeepNewest revokes unexpired tokens for subjectHash
+	// in orgID until at most keep live tokens remain. keepJTI is always
+	// retained. Oldest live tokens are revoked first. keep <= 1 keeps only
+	// keepJTI.
+	RevokeTokensBySubjectKeepNewest(ctx context.Context, orgID, subjectHash, keepJTI string, keep int) (int, error)
 }
 
 // SessionService manages time-based session tokens tied to member certificates.
@@ -806,6 +811,11 @@ func machineSessionSubject(orgID, appID, envID string) string {
 	return subject
 }
 
+// maxConcurrentMachineSessions is the live token cap per workload subject.
+// EnvSync API and MCP are separate processes that cache tokens for the same
+// subject; a cap of 1 makes each issuance revoke the other process's token.
+const maxConcurrentMachineSessions = 2
+
 func requireMachineSessionReadScopes(scopes []string) error {
 	for _, scope := range scopes {
 		if scope == "" {
@@ -878,7 +888,7 @@ func (s *SessionService) IssueMachineSessionForCaller(ctx context.Context, appID
 	if err != nil {
 		return nil, internalError("failed to read issued machine session", err)
 	}
-	if _, err := s.policyStore.RevokeTokensBySubjectExcept(ctx, principal.TenantID, auth.HashSubject(memberID), jti); err != nil {
+	if _, err := s.policyStore.RevokeTokensBySubjectKeepNewest(ctx, principal.TenantID, auth.HashSubject(memberID), jti, maxConcurrentMachineSessions); err != nil {
 		return nil, internalError("failed to revoke previous machine sessions", err)
 	}
 	return resp, nil
