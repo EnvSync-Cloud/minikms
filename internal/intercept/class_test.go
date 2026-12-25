@@ -137,6 +137,89 @@ func TestFixtureMemberReadDeniedInEnforce(t *testing.T) {
 	}
 }
 
+func TestFixtureEnvBoundMachineRejectedOnRawKMS(t *testing.T) {
+	raw := signToken(t, jwt.MapClaims{
+		"jti":         "jti-env-machine",
+		"sub":         "workload:org-1:app-1:prod",
+		"org":         "org-1",
+		"kind":        authn.KindMachine,
+		"app":         "app-1",
+		"env":         "prod",
+		"cert_serial": "abc123",
+		"exp":         time.Now().Add(time.Hour).Unix(),
+	})
+	link := &chain{
+		validator: &fakeValidator{scopes: []string{"vault:read", "vault:write"}},
+		limiter:   &fakeLimiter{allow: true},
+		proofs:    &dpop.Checker{Mode: dpop.ModeEnforce},
+	}
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+raw))
+	kmsMethods := []string{
+		pb.KMSService_Encrypt_FullMethodName,
+		pb.KMSService_Decrypt_FullMethodName,
+		pb.KMSService_BatchEncrypt_FullMethodName,
+		pb.KMSService_BatchDecrypt_FullMethodName,
+		pb.KMSService_ReEncrypt_FullMethodName,
+	}
+	for _, method := range kmsMethods {
+		_, err := link.authUnary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(context.Context, any) (any, error) {
+			t.Fatalf("env-bound machine principal reached %s", method)
+			return nil, nil
+		})
+		if status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("%s code = %s", method, status.Code(err))
+		}
+	}
+	called := false
+	_, err := link.authUnary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: pb.VaultService_Read_FullMethodName}, func(context.Context, any) (any, error) {
+		called = true
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatalf("vault read for env-bound machine: %v", err)
+	}
+	if !called {
+		t.Fatal("vault read handler was not called")
+	}
+}
+
+func TestFixtureAppBoundMachineAllowedOnRawKMS(t *testing.T) {
+	raw := signToken(t, jwt.MapClaims{
+		"jti":         "jti-app-machine",
+		"sub":         "workload:org-1:flagsmith-server-key",
+		"org":         "org-1",
+		"kind":        authn.KindMachine,
+		"app":         "flagsmith-server-key",
+		"cert_serial": "abc123",
+		"exp":         time.Now().Add(time.Hour).Unix(),
+	})
+	link := &chain{
+		validator: &fakeValidator{scopes: []string{"vault:read", "vault:write"}},
+		limiter:   &fakeLimiter{allow: true},
+		proofs:    &dpop.Checker{Mode: dpop.ModeEnforce},
+	}
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+raw))
+	for _, method := range []string{
+		pb.KMSService_Encrypt_FullMethodName,
+		pb.KMSService_Decrypt_FullMethodName,
+		pb.KMSService_BatchEncrypt_FullMethodName,
+		pb.KMSService_BatchDecrypt_FullMethodName,
+		pb.KMSService_ReEncrypt_FullMethodName,
+	} {
+		called := false
+		_, err := link.authUnary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(context.Context, any) (any, error) {
+			called = true
+			return nil, nil
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		if !called {
+			t.Fatalf("%s handler was not called", method)
+		}
+	}
+}
+
 func TestFixtureServiceCanIssueMachineSessionInEnforce(t *testing.T) {
 	raw := signToken(t, jwt.MapClaims{
 		"jti":         "jti-service-issue",

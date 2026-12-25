@@ -250,6 +250,28 @@ func TestValidateByJTI_ActiveCertificate(t *testing.T) {
 	}
 }
 
+func TestValidateByJTI_ExpiredCertificate(t *testing.T) {
+	raw := signTestJWT(t, jwt.MapClaims{
+		"jti":         "jti-expired-cert",
+		"sub":         "member-1",
+		"org":         "org-1",
+		"cert_serial": "ee44",
+	})
+	reg := newMockRegistry()
+	reg.tokens["jti-expired-cert"] = &TokenEntry{
+		JTI:           "jti-expired-cert",
+		JWTHash:       HashJWT(raw),
+		ExpiresAt:     time.Now().Add(time.Hour),
+		CertSerial:    "ee44",
+		CertStatus:    "active",
+		CertExpiresAt: time.Now().Add(-time.Minute),
+	}
+	_, err := NewJWTValidator(reg).ValidateByJTI(context.Background(), "jti-expired-cert", raw)
+	if !errors.Is(err, errCertificateExpired) {
+		t.Fatalf("err = %v, want expired certificate", err)
+	}
+}
+
 func TestValidateByJTI_CertSerialMismatch(t *testing.T) {
 	raw := signTestJWT(t, jwt.MapClaims{
 		"jti":         "jti-mismatch",

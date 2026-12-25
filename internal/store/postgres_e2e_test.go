@@ -304,6 +304,7 @@ func TestPostgres_TokenCertificateStatus(t *testing.T) {
 	serialLive := suffix + "a1"
 	serialRevoked := suffix + "b2"
 	serialMissing := suffix + "c3"
+	serialExpired := suffix + "d4"
 
 	for _, serial := range []string{serialLive, serialRevoked} {
 		if err := pg.StoreCertificate(ctx, &pkistore.CertRecord{
@@ -318,6 +319,18 @@ func TestPostgres_TokenCertificateStatus(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("StoreCertificate %s: %v", serial, err)
 		}
+	}
+	if err := pg.StoreCertificate(ctx, &pkistore.CertRecord{
+		SerialNumber: serialExpired,
+		CertType:     "member",
+		OrgID:        orgID,
+		SubjectCN:    "member",
+		CertPEM:      "test-cert",
+		Status:       "active",
+		IssuedAt:     time.Now().Add(-2 * time.Hour),
+		ExpiresAt:    time.Now().Add(-time.Minute),
+	}); err != nil {
+		t.Fatalf("StoreCertificate %s: %v", serialExpired, err)
 	}
 
 	sign := func(claims jwt.MapClaims) string {
@@ -349,14 +362,17 @@ func TestPostgres_TokenCertificateStatus(t *testing.T) {
 	jtiLive := "live-" + serialLive
 	jtiRevoked := "revoked-" + serialRevoked
 	jtiMissing := "missing-" + serialMissing
+	jtiExpired := "expired-" + serialExpired
 	jtiLegacy := "legacy-" + suffix
 	rawLive := sign(jwt.MapClaims{"jti": jtiLive, "sub": "member-live", "org": orgID, "cert_serial": serialLive})
 	rawRevoked := sign(jwt.MapClaims{"jti": jtiRevoked, "sub": "member-revoked", "org": orgID, "cert_serial": serialRevoked})
 	rawMissing := sign(jwt.MapClaims{"jti": jtiMissing, "sub": "member-missing", "org": orgID, "cert_serial": serialMissing})
+	rawExpired := sign(jwt.MapClaims{"jti": jtiExpired, "sub": "member-expired", "org": orgID, "cert_serial": serialExpired})
 	rawLegacy := sign(jwt.MapClaims{"jti": jtiLegacy, "sub": "member-legacy", "org": orgID, "cert_serial": ""})
 	storeSession(jtiLive, serialLive, rawLive)
 	storeSession(jtiRevoked, serialRevoked, rawRevoked)
 	storeSession(jtiMissing, serialMissing, rawMissing)
+	storeSession(jtiExpired, serialExpired, rawExpired)
 	storeSession(jtiLegacy, "", rawLegacy)
 
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -375,6 +391,16 @@ func TestPostgres_TokenCertificateStatus(t *testing.T) {
 	v := auth.NewJWTValidator(pg)
 	if _, err := v.ValidateByJTI(ctx, jtiLive, rawLive); err != nil {
 		t.Fatalf("live certificate: %v", err)
+	}
+	liveTok, err := pg.GetToken(ctx, jtiLive)
+	if err != nil || liveTok == nil {
+		t.Fatalf("GetToken live: %v", err)
+	}
+	if liveTok.CertExpiresAt.IsZero() || !liveTok.CertExpiresAt.After(time.Now()) {
+		t.Fatalf("live CertExpiresAt = %s", liveTok.CertExpiresAt)
+	}
+	if _, err := v.ValidateByJTI(ctx, jtiExpired, rawExpired); err == nil || !strings.Contains(err.Error(), "certificate has expired") {
+		t.Fatalf("expired certificate err = %v", err)
 	}
 	if _, err := v.ValidateByJTI(ctx, nonCertClaims.ID, rawNonCert); err != nil {
 		t.Fatalf("non-cert token: %v", err)

@@ -22,9 +22,14 @@ func authenticatedTenant(ctx context.Context, requestTenantID string) (authn.Pri
 // requireScope rejects a caller whose session was not granted scope.
 // The check does not depend on the proof mode.
 // requireMachineBinding limits a machine token to its app.
+// Environment-bound machine tokens cannot call raw KMS methods: those RPCs
+// have no environment field, so an env claim cannot be enforced there.
 func requireMachineBinding(principal authn.Principal, scopeID string) error {
 	if principal.Kind != authn.KindMachine {
 		return nil
+	}
+	if principal.EnvID != "" {
+		return NewDomainError(ErrorPermissionDenied, "permission denied", nil)
 	}
 	if principal.AppID == "" || principal.AppID != scopeID {
 		return NewDomainError(ErrorPermissionDenied, "app access denied", nil)

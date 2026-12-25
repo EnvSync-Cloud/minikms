@@ -39,6 +39,9 @@ type mockTokenRegistry struct {
 	grantOrg     string
 	memberSerial string
 	sealed       []byte
+	storeErr     error
+	policy       *mockPolicyStore
+	policyOrg    string
 }
 
 func newMockTokenRegistry() *mockTokenRegistry {
@@ -47,9 +50,19 @@ func newMockTokenRegistry() *mockTokenRegistry {
 
 func (m *mockTokenRegistry) StoreToken(_ context.Context, e *auth.TokenEntry) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	if m.storeErr != nil {
+		err := m.storeErr
+		m.mu.Unlock()
+		return err
+	}
 	cp := *e
 	m.tokens[e.JTI] = &cp
+	policy := m.policy
+	orgID := m.policyOrg
+	m.mu.Unlock()
+	if policy != nil && orgID != "" {
+		policy.addToken(orgID, e.SubjectHash, &cp)
+	}
 	return nil
 }
 
@@ -217,9 +230,11 @@ func (m *mockCertStore) GetCertRevocationEntry(_ context.Context, _ string) (*pk
 }
 
 type mockPolicyStore struct {
-	mu       sync.RWMutex
-	policies map[string]*store.OrgSecurityPolicy
-	tokens   map[string][]*auth.TokenEntry
+	mu        sync.RWMutex
+	policies  map[string]*store.OrgSecurityPolicy
+	tokens    map[string][]*auth.TokenEntry
+	revokeErr error
+	registry  *mockTokenRegistry
 }
 
 func newMockPolicyStore() *mockPolicyStore {
@@ -266,16 +281,46 @@ func (m *mockPolicyStore) GetTokensBySubject(_ context.Context, orgID, subjectHa
 }
 
 func (m *mockPolicyStore) RevokeTokensBySubject(_ context.Context, orgID, subjectHash string) (int, error) {
+	return m.revokeSubject(orgID, subjectHash, "")
+}
+
+func (m *mockPolicyStore) RevokeTokensBySubjectExcept(_ context.Context, orgID, subjectHash, keepJTI string) (int, error) {
+	return m.revokeSubject(orgID, subjectHash, keepJTI)
+}
+
+func (m *mockPolicyStore) revokeSubject(orgID, subjectHash, keepJTI string) (int, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	if m.revokeErr != nil {
+		err := m.revokeErr
+		m.mu.Unlock()
+		return 0, err
+	}
 	count := 0
 	for _, e := range m.tokens[scopedTokenKey(orgID, subjectHash)] {
-		if !e.Revoked {
+		if !e.Revoked && e.JTI != keepJTI {
 			e.Revoked = true
 			count++
 		}
 	}
+	reg := m.registry
+	m.mu.Unlock()
+	if reg != nil {
+		reg.mu.Lock()
+		for _, e := range reg.tokens {
+			if e.SubjectHash == subjectHash && e.JTI != keepJTI && !e.Revoked {
+				e.Revoked = true
+				count++
+			}
+		}
+		reg.mu.Unlock()
+	}
 	return count, nil
+}
+
+func linkMachineSessionStores(registry *mockTokenRegistry, policy *mockPolicyStore, orgID string) {
+	registry.policy = policy
+	registry.policyOrg = orgID
+	policy.registry = registry
 }
 
 type mockAuditStore struct{}
@@ -530,6 +575,30 @@ func jwtID(t *testing.T, token string) string {
 	return jti
 }
 
+func jwtSubject(t *testing.T, token string) string {
+	t.Helper()
+	claims := jwt.MapClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(token, claims); err != nil {
+		t.Fatal(err)
+	}
+	sub, _ := claims["sub"].(string)
+	if sub == "" {
+		t.Fatal("token has no sub")
+	}
+	return sub
+}
+
+func machineServicePrincipal(orgID, certSerial string) context.Context {
+	return authn.WithPrincipal(context.Background(), authn.Principal{
+		TenantID:   orgID,
+		ActorID:    "bootstrap-admin-" + orgID,
+		Role:       "admin",
+		Kind:       authn.KindService,
+		CertSerial: certSerial,
+		Scopes:     []string{"vault:read", "vault:write", "vault:delete", "pki:issue"},
+	})
+}
+
 func TestIssueBootstrapSession_AdminRole(t *testing.T) {
 	svc, _, certStore, _ := setupTestSessionService(t)
 	if err := certStore.StoreCertificate(context.Background(), &pkistore.CertRecord{
@@ -612,15 +681,8 @@ func TestIssueMachineSession_KindAndAppBinding(t *testing.T) {
 func TestIssueMachineSessionForCaller_ServicePrincipal(t *testing.T) {
 	svc, _, certStore, _ := setupTestSessionService(t)
 	storeActiveMemberCert(t, certStore, "org-1", "abc123")
-	ctx := authn.WithPrincipal(context.Background(), authn.Principal{
-		TenantID:   "org-1",
-		ActorID:    "bootstrap-admin-org-1",
-		Role:       "admin",
-		Kind:       authn.KindService,
-		CertSerial: "abc123",
-		Scopes:     []string{"vault:read", "vault:write", "vault:delete", "pki:issue"},
-	})
-	resp, err := svc.IssueMachineSessionForCaller(ctx, "flagsmith-server-key", "", []string{"vault:read", "pki:issue"})
+	ctx := machineServicePrincipal("org-1", "abc123")
+	resp, err := svc.IssueMachineSessionForCaller(ctx, "flagsmith-server-key", "", []string{"vault:read"})
 	if err != nil {
 		t.Fatalf("IssueMachineSessionForCaller: %v", err)
 	}
@@ -631,9 +693,256 @@ func TestIssueMachineSessionForCaller_ServicePrincipal(t *testing.T) {
 	if !validated.Valid || validated.MemberID != "workload:org-1:flagsmith-server-key" || validated.CertSerial != "abc123" {
 		t.Fatalf("session = %+v", validated)
 	}
-	if HasScope(validated, "pki:issue") || !HasScope(validated, "vault:read") {
+	if HasScope(validated, "pki:issue") || HasScope(validated, "vault:write") || !HasScope(validated, "vault:read") {
 		t.Fatalf("scopes = %v", validated.Scopes)
 	}
+}
+
+func TestIssueMachineSessionForCaller_EnvSyncDecryptShape(t *testing.T) {
+	svc, _, certStore, _ := setupTestSessionService(t)
+	storeActiveMemberCert(t, certStore, "org-1", "abc123")
+	ctx := machineServicePrincipal("org-1", "abc123")
+	resp, err := svc.IssueMachineSessionForCaller(ctx, "flagsmith-server-key", "", nil)
+	if err != nil {
+		t.Fatalf("IssueMachineSessionForCaller: %v", err)
+	}
+	validated, err := svc.ValidateSession(context.Background(), &ValidateSessionRequest{SessionToken: resp.SessionToken})
+	if err != nil {
+		t.Fatalf("ValidateSession: %v", err)
+	}
+	if !validated.Valid || validated.MemberID != "workload:org-1:flagsmith-server-key" {
+		t.Fatalf("session = %+v", validated)
+	}
+	if len(validated.Scopes) != 1 || validated.Scopes[0] != "vault:read" {
+		t.Fatalf("scopes = %v, want [vault:read]", validated.Scopes)
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.Split(resp.SessionToken, ".")[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(payload)
+	if strings.Contains(body, `"env":`) && !strings.Contains(body, `"env":""`) {
+		t.Fatalf("envsync decrypt token must not carry a non-empty env claim: %s", payload)
+	}
+}
+
+func TestIssueMachineSessionForCaller_RejectsMutationScopes(t *testing.T) {
+	svc, _, certStore, _ := setupTestSessionService(t)
+	storeActiveMemberCert(t, certStore, "org-1", "abc123")
+	ctx := machineServicePrincipal("org-1", "abc123")
+	for _, scopes := range [][]string{
+		{"vault:write"},
+		{"vault:delete"},
+		{"pki:issue"},
+		{"vault:read", "vault:write"},
+		{"vault:read", "vault:delete"},
+	} {
+		if _, err := svc.IssueMachineSessionForCaller(ctx, "app-1", "", scopes); err == nil {
+			t.Fatalf("mutation scopes %v were accepted", scopes)
+		} else {
+			assertErrorKind(t, err, ErrorInvalidArgument)
+		}
+	}
+	resp, err := svc.IssueMachineSessionForCaller(ctx, "app-1", "", []string{"vault:read"})
+	if err != nil {
+		t.Fatalf("read scope: %v", err)
+	}
+	validated, err := svc.ValidateSession(context.Background(), &ValidateSessionRequest{SessionToken: resp.SessionToken})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !HasScope(validated, "vault:read") || HasScope(validated, "vault:write") || HasScope(validated, "vault:delete") {
+		t.Fatalf("scopes = %v", validated.Scopes)
+	}
+}
+
+func TestIssueMachineSessionForCaller_BackingCertificate(t *testing.T) {
+	t.Run("expired", func(t *testing.T) {
+		svc, _, certStore, _ := setupTestSessionService(t)
+		storeActiveMemberCert(t, certStore, "org-1", "abc123")
+		certStore.certs["abc123"].ExpiresAt = time.Now().Add(-time.Minute)
+		if _, err := svc.IssueMachineSessionForCaller(machineServicePrincipal("org-1", "abc123"), "app-1", "", []string{"vault:read"}); err == nil {
+			t.Fatal("expired backing certificate issued a machine session")
+		} else {
+			assertErrorKind(t, err, ErrorUnauthenticated)
+		}
+	})
+	t.Run("inactive", func(t *testing.T) {
+		svc, _, certStore, _ := setupTestSessionService(t)
+		storeActiveMemberCert(t, certStore, "org-1", "abc123")
+		certStore.certs["abc123"].Status = "revoked"
+		if _, err := svc.IssueMachineSessionForCaller(machineServicePrincipal("org-1", "abc123"), "app-1", "", []string{"vault:read"}); err == nil {
+			t.Fatal("inactive backing certificate issued a machine session")
+		} else {
+			assertErrorKind(t, err, ErrorUnauthenticated)
+		}
+	})
+	t.Run("missing", func(t *testing.T) {
+		svc, _, _, _ := setupTestSessionService(t)
+		if _, err := svc.IssueMachineSessionForCaller(machineServicePrincipal("org-1", "abc123"), "app-1", "", []string{"vault:read"}); err == nil {
+			t.Fatal("missing backing certificate issued a machine session")
+		} else {
+			assertErrorKind(t, err, ErrorUnauthenticated)
+		}
+	})
+	t.Run("caps_ttl", func(t *testing.T) {
+		svc, _, certStore, policyStore := setupTestSessionService(t)
+		storeActiveMemberCert(t, certStore, "org-1", "abc123")
+		certExpiry := time.Now().Add(2 * time.Minute).UTC().Truncate(time.Second)
+		certStore.certs["abc123"].ExpiresAt = certExpiry
+		policyStore.mu.Lock()
+		policyStore.policies["org-1"] = &store.OrgSecurityPolicy{
+			OrgID:              "org-1",
+			SessionDurationSec: 3600,
+			MaxSessionTokens:   10,
+		}
+		policyStore.mu.Unlock()
+		resp, err := svc.IssueMachineSessionForCaller(machineServicePrincipal("org-1", "abc123"), "app-1", "", []string{"vault:read"})
+		if err != nil {
+			t.Fatalf("IssueMachineSessionForCaller: %v", err)
+		}
+		if resp.ExpiresAt.After(certExpiry) {
+			t.Fatalf("session exp %s is after certificate exp %s", resp.ExpiresAt, certExpiry)
+		}
+	})
+}
+
+func TestIssueMachineSessionForCaller_SubjectIncludesEnv(t *testing.T) {
+	svc, registry, certStore, policyStore := setupTestSessionService(t)
+	storeActiveMemberCert(t, certStore, "org-1", "abc123")
+	linkMachineSessionStores(registry, policyStore, "org-1")
+	ctx := machineServicePrincipal("org-1", "abc123")
+	envA, err := svc.IssueMachineSessionForCaller(ctx, "app-1", "env-a", []string{"vault:read"})
+	if err != nil {
+		t.Fatalf("env-a: %v", err)
+	}
+	envB, err := svc.IssueMachineSessionForCaller(ctx, "app-1", "env-b", []string{"vault:read"})
+	if err != nil {
+		t.Fatalf("env-b: %v", err)
+	}
+	appOnly, err := svc.IssueMachineSessionForCaller(ctx, "app-1", "", []string{"vault:read"})
+	if err != nil {
+		t.Fatalf("app-only: %v", err)
+	}
+	if got, want := jwtSubject(t, envA.SessionToken), "workload:org-1:app-1:env-a"; got != want {
+		t.Fatalf("env-a subject = %q, want %q", got, want)
+	}
+	if got, want := jwtSubject(t, envB.SessionToken), "workload:org-1:app-1:env-b"; got != want {
+		t.Fatalf("env-b subject = %q, want %q", got, want)
+	}
+	if got, want := jwtSubject(t, appOnly.SessionToken), "workload:org-1:app-1"; got != want {
+		t.Fatalf("app-only subject = %q, want %q", got, want)
+	}
+	for name, token := range map[string]string{
+		"env-a":    envA.SessionToken,
+		"env-b":    envB.SessionToken,
+		"app-only": appOnly.SessionToken,
+	} {
+		validated, err := svc.ValidateSession(context.Background(), &ValidateSessionRequest{SessionToken: token})
+		if err != nil {
+			t.Fatalf("%s validate: %v", name, err)
+		}
+		if !validated.Valid {
+			t.Fatalf("%s token was revoked by a later issue", name)
+		}
+	}
+}
+
+func TestIssueMachineSessionForCaller_SafeReplacement(t *testing.T) {
+	t.Run("failed_mint_preserves_existing", func(t *testing.T) {
+		svc, registry, certStore, policyStore := setupTestSessionService(t)
+		storeActiveMemberCert(t, certStore, "org-1", "abc123")
+		linkMachineSessionStores(registry, policyStore, "org-1")
+		ctx := machineServicePrincipal("org-1", "abc123")
+		first, err := svc.IssueMachineSessionForCaller(ctx, "app-1", "", []string{"vault:read"})
+		if err != nil {
+			t.Fatalf("first issue: %v", err)
+		}
+		registry.mu.Lock()
+		registry.storeErr = errors.New("store failed")
+		registry.mu.Unlock()
+		if _, err := svc.IssueMachineSessionForCaller(ctx, "app-1", "", []string{"vault:read"}); err == nil {
+			t.Fatal("failed mint was reported as success")
+		}
+		validated, err := svc.ValidateSession(context.Background(), &ValidateSessionRequest{SessionToken: first.SessionToken})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !validated.Valid {
+			t.Fatal("failed mint revoked the existing valid token")
+		}
+	})
+	t.Run("revocation_error_is_propagated", func(t *testing.T) {
+		svc, registry, certStore, policyStore := setupTestSessionService(t)
+		storeActiveMemberCert(t, certStore, "org-1", "abc123")
+		linkMachineSessionStores(registry, policyStore, "org-1")
+		ctx := machineServicePrincipal("org-1", "abc123")
+		first, err := svc.IssueMachineSessionForCaller(ctx, "app-1", "", []string{"vault:read"})
+		if err != nil {
+			t.Fatalf("first issue: %v", err)
+		}
+		policyStore.mu.Lock()
+		policyStore.revokeErr = errors.New("revoke failed")
+		policyStore.mu.Unlock()
+		if _, err := svc.IssueMachineSessionForCaller(ctx, "app-1", "", []string{"vault:read"}); err == nil {
+			t.Fatal("revocation failure was swallowed")
+		} else {
+			assertErrorKind(t, err, ErrorInternal)
+		}
+		validated, err := svc.ValidateSession(context.Background(), &ValidateSessionRequest{SessionToken: first.SessionToken})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !validated.Valid {
+			t.Fatal("revocation failure invalidated the existing token")
+		}
+	})
+	t.Run("replacement_respects_session_cap", func(t *testing.T) {
+		svc, registry, certStore, policyStore := setupTestSessionService(t)
+		storeActiveMemberCert(t, certStore, "org-1", "abc123")
+		linkMachineSessionStores(registry, policyStore, "org-1")
+		policyStore.mu.Lock()
+		policyStore.policies["org-1"] = &store.OrgSecurityPolicy{
+			OrgID:              "org-1",
+			SessionDurationSec: 3600,
+			MaxSessionTokens:   1,
+		}
+		policyStore.mu.Unlock()
+		ctx := machineServicePrincipal("org-1", "abc123")
+		first, err := svc.IssueMachineSessionForCaller(ctx, "app-1", "", []string{"vault:read"})
+		if err != nil {
+			t.Fatalf("first issue: %v", err)
+		}
+		second, err := svc.IssueMachineSessionForCaller(ctx, "app-1", "", []string{"vault:read"})
+		if err != nil {
+			t.Fatalf("replacement at cap: %v", err)
+		}
+		firstVal, err := svc.ValidateSession(context.Background(), &ValidateSessionRequest{SessionToken: first.SessionToken})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if firstVal.Valid {
+			t.Fatal("replaced token is still valid")
+		}
+		secondVal, err := svc.ValidateSession(context.Background(), &ValidateSessionRequest{SessionToken: second.SessionToken})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !secondVal.Valid {
+			t.Fatal("replacement token is not valid")
+		}
+		active := 0
+		registry.mu.RLock()
+		for _, e := range registry.tokens {
+			if !e.Revoked && e.ExpiresAt.After(time.Now()) {
+				active++
+			}
+		}
+		registry.mu.RUnlock()
+		if active != 1 {
+			t.Fatalf("active sessions = %d, want 1", active)
+		}
+	})
 }
 
 func TestIssueMachineSessionForCaller_RejectsMemberAndMachine(t *testing.T) {

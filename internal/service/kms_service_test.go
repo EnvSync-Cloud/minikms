@@ -637,6 +637,105 @@ func TestKMSService_OrgAPrincipalCannotOperateOnOrgB(t *testing.T) {
 	})
 }
 
+func TestFixtureMachineEnvBoundRejectedOnRawKMS(t *testing.T) {
+	svc := setupKMSService(t)
+	writer := authn.WithPrincipal(context.Background(), authn.Principal{
+		TenantID: "org-machine",
+		ActorID:  "member",
+		Scopes:   []string{"vault:read", "vault:write"},
+	})
+	enc, err := svc.Encrypt(writer, &EncryptRequest{
+		TenantID: "org-machine", ScopeID: "app-1", Plaintext: []byte("x"), AAD: "aad",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	envBound := authn.WithPrincipal(context.Background(), authn.Principal{
+		TenantID: "org-machine",
+		ActorID:  "workload",
+		Kind:     authn.KindMachine,
+		AppID:    "app-1",
+		EnvID:    "prod",
+		Scopes:   []string{"vault:read", "vault:write"},
+	})
+	appBound := authn.WithPrincipal(context.Background(), authn.Principal{
+		TenantID: "org-machine",
+		ActorID:  "workload",
+		Kind:     authn.KindMachine,
+		AppID:    "app-1",
+		Scopes:   []string{"vault:read", "vault:write"},
+	})
+
+	if _, err := svc.Encrypt(envBound, &EncryptRequest{
+		TenantID: "org-machine", ScopeID: "app-1", Plaintext: []byte("y"), AAD: "aad",
+	}); err == nil {
+		t.Fatal("env-bound machine token encrypted via KMS")
+	} else {
+		assertErrorKind(t, err, ErrorPermissionDenied)
+	}
+	if _, err := svc.Decrypt(envBound, &DecryptRequest{
+		TenantID: "org-machine", ScopeID: "app-1", Ciphertext: enc.Ciphertext, AAD: "aad", KeyVersionID: enc.KeyVersionID,
+	}); err == nil {
+		t.Fatal("env-bound machine token decrypted via KMS")
+	} else {
+		assertErrorKind(t, err, ErrorPermissionDenied)
+	}
+	if _, err := svc.BatchEncrypt(envBound, &BatchEncryptRequest{
+		TenantID: "org-machine", ScopeID: "app-1", Items: []BatchEncryptItem{{Plaintext: []byte("z"), AAD: "aad"}},
+	}); err == nil {
+		t.Fatal("env-bound machine token batch-encrypted via KMS")
+	} else {
+		assertErrorKind(t, err, ErrorPermissionDenied)
+	}
+	if _, err := svc.BatchDecrypt(envBound, &BatchDecryptRequest{
+		TenantID: "org-machine", ScopeID: "app-1", Items: []DecryptRequest{{
+			Ciphertext: enc.Ciphertext, AAD: "aad", KeyVersionID: enc.KeyVersionID,
+		}},
+	}); err == nil {
+		t.Fatal("env-bound machine token batch-decrypted via KMS")
+	} else {
+		assertErrorKind(t, err, ErrorPermissionDenied)
+	}
+	if _, err := svc.ReEncrypt(envBound, &ReEncryptRequest{
+		TenantID: "org-machine", ScopeID: "app-1", Ciphertext: enc.Ciphertext,
+		SourceAAD: "aad", TargetAAD: "aad-2", SourceKeyVersionID: enc.KeyVersionID,
+	}); err == nil {
+		t.Fatal("env-bound machine token re-encrypted via KMS")
+	} else {
+		assertErrorKind(t, err, ErrorPermissionDenied)
+	}
+
+	if _, err := svc.Encrypt(appBound, &EncryptRequest{
+		TenantID: "org-machine", ScopeID: "app-1", Plaintext: []byte("ok"), AAD: "aad",
+	}); err != nil {
+		t.Fatalf("app-bound machine encrypt: %v", err)
+	}
+	if _, err := svc.Decrypt(appBound, &DecryptRequest{
+		TenantID: "org-machine", ScopeID: "app-1", Ciphertext: enc.Ciphertext, AAD: "aad", KeyVersionID: enc.KeyVersionID,
+	}); err != nil {
+		t.Fatalf("app-bound machine decrypt: %v", err)
+	}
+	batch, err := svc.BatchEncrypt(appBound, &BatchEncryptRequest{
+		TenantID: "org-machine", ScopeID: "app-1", Items: []BatchEncryptItem{{Plaintext: []byte("ok"), AAD: "aad"}},
+	})
+	if err != nil {
+		t.Fatalf("app-bound machine batch encrypt: %v", err)
+	}
+	if _, err := svc.BatchDecrypt(appBound, &BatchDecryptRequest{
+		TenantID: "org-machine", ScopeID: "app-1", Items: []DecryptRequest{{
+			Ciphertext: batch.Items[0].Ciphertext, AAD: "aad", KeyVersionID: batch.Items[0].KeyVersionID,
+		}},
+	}); err != nil {
+		t.Fatalf("app-bound machine batch decrypt: %v", err)
+	}
+	if _, err := svc.ReEncrypt(appBound, &ReEncryptRequest{
+		TenantID: "org-machine", ScopeID: "app-1", Ciphertext: enc.Ciphertext,
+		SourceAAD: "aad", TargetAAD: "aad-2", SourceKeyVersionID: enc.KeyVersionID,
+	}); err != nil {
+		t.Fatalf("app-bound machine re-encrypt: %v", err)
+	}
+}
+
 func TestFixtureMachineAppBinding(t *testing.T) {
 	_, _, dekMgr, _, auditLogger, _, err := testutil.SetupTestKMSStack(testutil.TestRootKeyHex)
 	if err != nil {

@@ -313,7 +313,8 @@ func (s *PostgresStore) GetToken(ctx context.Context, jti string) (*auth.TokenEn
 		`SELECT t.jti, t.subject_hash, t.jwt_hash, t.issued_at, t.expires_at, t.revoked,
 		        COALESCE(t.cert_serial, ''),
 		        COALESCE(c.status, ''),
-		        COALESCE(t.scopes, '{}')
+		        COALESCE(t.scopes, '{}'),
+		        c.expires_at
 		 FROM token_registry t
 		 LEFT JOIN certificates c
 		   ON COALESCE(t.cert_serial, '') <> ''
@@ -321,12 +322,16 @@ func (s *PostgresStore) GetToken(ctx context.Context, jti string) (*auth.TokenEn
 		 WHERE t.jti = $1`, jti)
 
 	var e auth.TokenEntry
-	err := row.Scan(&e.JTI, &e.SubjectHash, &e.JWTHash, &e.IssuedAt, &e.ExpiresAt, &e.Revoked, &e.CertSerial, &e.CertStatus, &e.Scopes)
+	var certExp *time.Time
+	err := row.Scan(&e.JTI, &e.SubjectHash, &e.JWTHash, &e.IssuedAt, &e.ExpiresAt, &e.Revoked, &e.CertSerial, &e.CertStatus, &e.Scopes, &certExp)
 	if err == pgx.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if certExp != nil {
+		e.CertExpiresAt = *certExp
 	}
 	return &e, nil
 }
@@ -1362,6 +1367,7 @@ func (s *PostgresStore) UpsertOrgSecurityPolicy(ctx context.Context, policy *Org
 
 // GetTokensBySubject returns unexpired tokens for a subject in one org.
 // token_registry has no org column; the minting certificate supplies it.
+// Revoked unexpired rows are included so ListSessions can report them.
 func (s *PostgresStore) GetTokensBySubject(ctx context.Context, orgID, subjectHash string) ([]*auth.TokenEntry, error) {
 	if orgID == "" || subjectHash == "" {
 		return nil, fmt.Errorf("org_id and subject_hash are required")
@@ -1406,6 +1412,32 @@ func (s *PostgresStore) RevokeTokensBySubject(ctx context.Context, orgID, subjec
 		   AND t.revoked = FALSE
 		   AND t.expires_at > NOW()`,
 		orgID, subjectHash)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+// RevokeTokensBySubjectExcept revokes unexpired tokens for a subject in one org
+// except keepJTI. An empty keepJTI revokes the full subject set.
+func (s *PostgresStore) RevokeTokensBySubjectExcept(ctx context.Context, orgID, subjectHash, keepJTI string) (int, error) {
+	if keepJTI == "" {
+		return s.RevokeTokensBySubject(ctx, orgID, subjectHash)
+	}
+	if orgID == "" || subjectHash == "" {
+		return 0, fmt.Errorf("org_id and subject_hash are required")
+	}
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE token_registry AS t
+		 SET revoked = TRUE
+		 FROM certificates AS c
+		 WHERE t.cert_serial = c.serial_number
+		   AND c.org_id = $1
+		   AND t.subject_hash = $2
+		   AND t.jti <> $3
+		   AND t.revoked = FALSE
+		   AND t.expires_at > NOW()`,
+		orgID, subjectHash, keepJTI)
 	if err != nil {
 		return 0, err
 	}

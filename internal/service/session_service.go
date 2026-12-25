@@ -30,9 +30,14 @@ import (
 type SessionPolicyStore interface {
 	GetOrgSecurityPolicy(ctx context.Context, orgID string) (*store.OrgSecurityPolicy, error)
 	// GetTokensBySubject returns unexpired tokens for subjectHash in orgID only.
+	// Revoked unexpired rows are included so ListSessions can show them; session
+	// count filters Revoked in process.
 	GetTokensBySubject(ctx context.Context, orgID, subjectHash string) ([]*auth.TokenEntry, error)
 	// RevokeTokensBySubject revokes unexpired tokens for subjectHash in orgID only.
 	RevokeTokensBySubject(ctx context.Context, orgID, subjectHash string) (int, error)
+	// RevokeTokensBySubjectExcept revokes unexpired tokens for subjectHash in
+	// orgID except keepJTI. An empty keepJTI revokes the full subject set.
+	RevokeTokensBySubjectExcept(ctx context.Context, orgID, subjectHash, keepJTI string) (int, error)
 }
 
 // SessionService manages time-based session tokens tied to member certificates.
@@ -184,7 +189,7 @@ func (s *SessionService) CreateSessionByCert(ctx context.Context, req *CreateSes
 	scopes := s.resolveScopes(req.Scopes, role)
 
 	// Issue session token
-	return s.issueSessionToken(ctx, memberID, orgID, role, certRecord.SerialNumber, scopes, "", "", "")
+	return s.issueSessionToken(ctx, memberID, orgID, role, certRecord.SerialNumber, scopes, "", "", "", time.Time{}, false)
 }
 
 // parseMemberCertProof checks that the caller holds the presented certificate's
@@ -365,7 +370,7 @@ func (s *SessionService) ValidateSession(ctx context.Context, req *ValidateSessi
 	if err != nil {
 		return nil, internalError("failed to check session certificate", err)
 	}
-	if certRecord == nil || certRecord.Status != "active" {
+	if certRecord == nil || certRecord.Status != "active" || !certRecord.ExpiresAt.After(time.Now()) {
 		return &ValidateSessionResponse{Valid: false}, nil
 	}
 
@@ -764,7 +769,7 @@ func (s *SessionService) IssueBootstrapSession(ctx context.Context, memberID, or
 	}
 	// Reissue replaces the previous admin session so the per-subject cap is not exhausted.
 	_, _ = s.policyStore.RevokeTokensBySubject(ctx, orgID, auth.HashSubject(memberID))
-	resp, err := s.issueSessionToken(ctx, memberID, orgID, role, certSerial, s.resolveScopes(nil, role), authn.KindService, "", "")
+	resp, err := s.issueSessionToken(ctx, memberID, orgID, role, certSerial, s.resolveScopes(nil, role), authn.KindService, "", "", time.Time{}, false)
 	if err != nil {
 		return "", err
 	}
@@ -773,6 +778,10 @@ func (s *SessionService) IssueBootstrapSession(ctx context.Context, memberID, or
 
 // IssueMachineSession mints a workload session. It cannot carry admin or PKI scopes.
 func (s *SessionService) IssueMachineSession(ctx context.Context, memberID, orgID, certSerial, appID, envID string, scopes []string) (*CreateSessionResponse, error) {
+	return s.issueMachineSession(ctx, memberID, orgID, certSerial, appID, envID, scopes, time.Time{}, false)
+}
+
+func (s *SessionService) issueMachineSession(ctx context.Context, memberID, orgID, certSerial, appID, envID string, scopes []string, capExpiry time.Time, replaceSubject bool) (*CreateSessionResponse, error) {
 	if memberID == "" || orgID == "" || certSerial == "" || appID == "" {
 		return nil, invalidArgument("machine session fields are required")
 	}
@@ -786,11 +795,54 @@ func (s *SessionService) IssueMachineSession(ctx context.Context, memberID, orgI
 	if len(granted) == 0 {
 		granted = []string{"vault:read"}
 	}
-	return s.issueSessionToken(ctx, memberID, orgID, "machine", certSerial, granted, authn.KindMachine, appID, envID)
+	return s.issueSessionToken(ctx, memberID, orgID, "machine", certSerial, granted, authn.KindMachine, appID, envID, capExpiry, replaceSubject)
 }
 
-func machineSessionSubject(orgID, appID string) string {
-	return "workload:" + orgID + ":" + appID
+func machineSessionSubject(orgID, appID, envID string) string {
+	subject := "workload:" + orgID + ":" + appID
+	if envID != "" {
+		subject += ":" + envID
+	}
+	return subject
+}
+
+func requireMachineSessionReadScopes(scopes []string) error {
+	for _, scope := range scopes {
+		if scope == "" {
+			continue
+		}
+		if scope != "vault:read" {
+			return invalidArgument("machine sessions are read-only")
+		}
+	}
+	return nil
+}
+
+func (s *SessionService) requireActiveBackingCert(ctx context.Context, serial string) (*pkistore.CertRecord, error) {
+	if s.certStore == nil {
+		return nil, internalError("failed to check backing certificate", nil)
+	}
+	cert, err := s.certStore.GetCertificateBySerial(ctx, serial)
+	if err != nil {
+		return nil, internalError("failed to check backing certificate", err)
+	}
+	if cert == nil || cert.Status != "active" || !cert.ExpiresAt.After(time.Now()) {
+		return nil, NewDomainError(ErrorUnauthenticated, "certificate authentication failed",
+			fmt.Errorf("certificate not found, not active, or expired"))
+	}
+	return cert, nil
+}
+
+func sessionTokenJTI(token string) (string, error) {
+	claims := jwt.MapClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(token, claims); err != nil {
+		return "", err
+	}
+	jti, _ := claims["jti"].(string)
+	if jti == "" {
+		return "", fmt.Errorf("session token is missing jti")
+	}
+	return jti, nil
 }
 
 // IssueMachineSessionForCaller mints a workload session for the authenticated
@@ -810,14 +862,30 @@ func (s *SessionService) IssueMachineSessionForCaller(ctx context.Context, appID
 	if appID == "" {
 		return nil, invalidArgument("app_id is required")
 	}
-	memberID := machineSessionSubject(principal.TenantID, appID)
-	// Reissue replaces the previous workload session so the per-subject cap is not exhausted.
-	_, _ = s.policyStore.RevokeTokensBySubject(ctx, principal.TenantID, auth.HashSubject(memberID))
-	return s.IssueMachineSession(ctx, memberID, principal.TenantID, principal.CertSerial, appID, envID, scopes)
+	if err := requireMachineSessionReadScopes(scopes); err != nil {
+		return nil, err
+	}
+	cert, err := s.requireActiveBackingCert(ctx, principal.CertSerial)
+	if err != nil {
+		return nil, err
+	}
+	memberID := machineSessionSubject(principal.TenantID, appID, envID)
+	resp, err := s.issueMachineSession(ctx, memberID, principal.TenantID, principal.CertSerial, appID, envID, scopes, cert.ExpiresAt, true)
+	if err != nil {
+		return nil, err
+	}
+	jti, err := sessionTokenJTI(resp.SessionToken)
+	if err != nil {
+		return nil, internalError("failed to read issued machine session", err)
+	}
+	if _, err := s.policyStore.RevokeTokensBySubjectExcept(ctx, principal.TenantID, auth.HashSubject(memberID), jti); err != nil {
+		return nil, internalError("failed to revoke previous machine sessions", err)
+	}
+	return resp, nil
 }
 
 // issueSessionToken creates and stores a JWT session token.
-func (s *SessionService) issueSessionToken(ctx context.Context, memberID, orgID, role, certSerial string, scopes []string, kind, appID, envID string) (*CreateSessionResponse, error) {
+func (s *SessionService) issueSessionToken(ctx context.Context, memberID, orgID, role, certSerial string, scopes []string, kind, appID, envID string, capExpiry time.Time, replaceSubject bool) (*CreateSessionResponse, error) {
 	// Check session count limit
 	policy, err := s.policyStore.GetOrgSecurityPolicy(ctx, orgID)
 	if err != nil {
@@ -836,7 +904,11 @@ func (s *SessionService) issueSessionToken(ctx context.Context, memberID, orgID,
 			activeCount++
 		}
 	}
-	if activeCount >= policy.MaxSessionTokens {
+	if replaceSubject {
+		if policy.MaxSessionTokens < 1 {
+			return nil, NewDomainError(ErrorResourceExhausted, "maximum active sessions reached", nil)
+		}
+	} else if activeCount >= policy.MaxSessionTokens {
 		return nil, NewDomainError(ErrorResourceExhausted, "maximum active sessions reached", nil)
 	}
 
@@ -849,6 +921,13 @@ func (s *SessionService) issueSessionToken(ctx context.Context, memberID, orgID,
 	jti := uuid.New().String()
 	now := time.Now()
 	expiresAt := now.Add(ttl)
+	if !capExpiry.IsZero() && capExpiry.Before(expiresAt) {
+		expiresAt = capExpiry
+	}
+	if !expiresAt.After(now) {
+		return nil, NewDomainError(ErrorUnauthenticated, "certificate authentication failed",
+			fmt.Errorf("session would expire at or before issue time"))
+	}
 
 	claims := SessionClaims{
 		RegisteredClaims: jwt.RegisteredClaims{

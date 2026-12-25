@@ -737,11 +737,15 @@ func (m *MockPolicyStore) GetTokensBySubject(_ context.Context, orgID, subjectHa
 }
 
 func (m *MockPolicyStore) RevokeTokensBySubject(_ context.Context, orgID, subjectHash string) (int, error) {
+	return m.RevokeTokensBySubjectExcept(context.Background(), orgID, subjectHash, "")
+}
+
+func (m *MockPolicyStore) RevokeTokensBySubjectExcept(_ context.Context, orgID, subjectHash, keepJTI string) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	count := 0
 	for _, e := range m.tokens[mockScopedTokenKey(orgID, subjectHash)] {
-		if !e.Revoked {
+		if !e.Revoked && e.JTI != keepJTI {
 			e.Revoked = true
 			count++
 		}

@@ -39,12 +39,16 @@ type TokenEntry struct {
 	// CertStatus is filled by lookup from certificates.status. It is not a token_registry column.
 	// Empty means the lookup found no certificate row.
 	CertStatus string
-	Scopes     []string // granted scopes
+	// CertExpiresAt is filled by lookup from certificates.expires_at. Zero means
+	// the lookup found no certificate row or the store did not populate expiry.
+	CertExpiresAt time.Time
+	Scopes        []string // granted scopes
 }
 
 var (
 	errCertificateMissing        = errors.New("certificate is missing")
 	errCertificateInactive       = errors.New("certificate is not active")
+	errCertificateExpired        = errors.New("certificate has expired")
 	errCertificateSerialMissing  = errors.New("certificate serial is missing")
 	errCertificateSerialMismatch = errors.New("certificate serial does not match")
 )
@@ -121,6 +125,9 @@ func certificateBindingError(entry *TokenEntry, rawJWT string) error {
 	}
 	if entry.CertStatus != "active" {
 		return errCertificateInactive
+	}
+	if !entry.CertExpiresAt.IsZero() && !time.Now().Before(entry.CertExpiresAt) {
+		return errCertificateExpired
 	}
 	if isSession && presented != entry.CertSerial {
 		return errCertificateSerialMismatch
