@@ -28,4 +28,10 @@ func TestMachineBindingRejectsUnscopedEnvironment(t *testing.T) {
 	if err := machineBinding(open, "app-1", ""); err != nil {
 		t.Fatal(err)
 	}
+	if err := machineBinding(open, "app-1", "prod"); err != nil {
+		t.Fatal(err)
+	}
+	if err := machineBinding(ctx, "app-1", "staging"); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("mismatched environment code = %s", status.Code(err))
+	}
 }

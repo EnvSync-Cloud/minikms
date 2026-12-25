@@ -1089,9 +1089,56 @@ func setupSessionAdapter(t *testing.T) (*SessionAdapter, *testutil.MockPKICertSt
 	registry := testutil.NewMockTokenRegistry()
 	certStore := testutil.NewMockPKICertStore()
 	policyStore := testutil.NewMockPolicyStore()
+	policyStore.BindTokenRegistry(registry)
 
 	sessionSvc := service.NewSessionService(signingKey, "test-issuer", time.Hour, registry, certStore, policyStore, auditLogger, store.NewMemoryChallengeStore())
 	return NewSessionAdapter(sessionSvc), certStore
+}
+
+func TestSessionAdapter_IssueMachineSessionThenValidate(t *testing.T) {
+	adapter, certStore := setupSessionAdapter(t)
+	const orgID = "org-1"
+	const serial = "machine-serial-1"
+	if err := certStore.StoreCertificate(context.Background(), &testutil.CertRecord{
+		SerialNumber: serial,
+		CertType:     "member",
+		OrgID:        orgID,
+		SubjectCN:    "svc",
+		CertPEM:      "test-cert",
+		Status:       "active",
+		IssuedAt:     time.Now().Add(-time.Hour),
+		ExpiresAt:    time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("StoreCertificate: %v", err)
+	}
+	ctx := authn.WithPrincipal(context.Background(), authn.Principal{
+		TenantID:   orgID,
+		ActorID:    "svc-1",
+		Role:       "admin",
+		Kind:       authn.KindService,
+		CertSerial: serial,
+		Scopes:     []string{"vault:read"},
+	})
+	issued, err := adapter.IssueMachineSession(ctx, &pb.IssueMachineSessionRequest{
+		AppId:  "app-1",
+		EnvId:  "prod",
+		Scopes: []string{"vault:read"},
+	})
+	if err != nil {
+		t.Fatalf("IssueMachineSession: %v", err)
+	}
+	if issued.GetSessionToken() == "" {
+		t.Fatal("empty session token")
+	}
+	got, err := adapter.ValidateSession(context.Background(), &pb.ValidateSessionRequest{
+		SessionToken: issued.GetSessionToken(),
+	})
+	if err != nil {
+		t.Fatalf("ValidateSession: %v", err)
+	}
+	if !got.Valid {
+		t.Fatal("issued machine session did not validate; PersistAndRetain must share the registry map")
+	}
 }
 
 func TestSessionAdapter_ValidateSession_Invalid(t *testing.T) {

@@ -304,6 +304,7 @@ func TestPostgres_TokenCertificateStatus(t *testing.T) {
 	serialLive := suffix + "a1"
 	serialRevoked := suffix + "b2"
 	serialMissing := suffix + "c3"
+	serialExpired := suffix + "d4"
 
 	for _, serial := range []string{serialLive, serialRevoked} {
 		if err := pg.StoreCertificate(ctx, &pkistore.CertRecord{
@@ -318,6 +319,18 @@ func TestPostgres_TokenCertificateStatus(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("StoreCertificate %s: %v", serial, err)
 		}
+	}
+	if err := pg.StoreCertificate(ctx, &pkistore.CertRecord{
+		SerialNumber: serialExpired,
+		CertType:     "member",
+		OrgID:        orgID,
+		SubjectCN:    "member",
+		CertPEM:      "test-cert",
+		Status:       "active",
+		IssuedAt:     time.Now().Add(-2 * time.Hour),
+		ExpiresAt:    time.Now().Add(-time.Minute),
+	}); err != nil {
+		t.Fatalf("StoreCertificate %s: %v", serialExpired, err)
 	}
 
 	sign := func(claims jwt.MapClaims) string {
@@ -349,14 +362,17 @@ func TestPostgres_TokenCertificateStatus(t *testing.T) {
 	jtiLive := "live-" + serialLive
 	jtiRevoked := "revoked-" + serialRevoked
 	jtiMissing := "missing-" + serialMissing
+	jtiExpired := "expired-" + serialExpired
 	jtiLegacy := "legacy-" + suffix
 	rawLive := sign(jwt.MapClaims{"jti": jtiLive, "sub": "member-live", "org": orgID, "cert_serial": serialLive})
 	rawRevoked := sign(jwt.MapClaims{"jti": jtiRevoked, "sub": "member-revoked", "org": orgID, "cert_serial": serialRevoked})
 	rawMissing := sign(jwt.MapClaims{"jti": jtiMissing, "sub": "member-missing", "org": orgID, "cert_serial": serialMissing})
+	rawExpired := sign(jwt.MapClaims{"jti": jtiExpired, "sub": "member-expired", "org": orgID, "cert_serial": serialExpired})
 	rawLegacy := sign(jwt.MapClaims{"jti": jtiLegacy, "sub": "member-legacy", "org": orgID, "cert_serial": ""})
 	storeSession(jtiLive, serialLive, rawLive)
 	storeSession(jtiRevoked, serialRevoked, rawRevoked)
 	storeSession(jtiMissing, serialMissing, rawMissing)
+	storeSession(jtiExpired, serialExpired, rawExpired)
 	storeSession(jtiLegacy, "", rawLegacy)
 
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -375,6 +391,16 @@ func TestPostgres_TokenCertificateStatus(t *testing.T) {
 	v := auth.NewJWTValidator(pg)
 	if _, err := v.ValidateByJTI(ctx, jtiLive, rawLive); err != nil {
 		t.Fatalf("live certificate: %v", err)
+	}
+	liveTok, err := pg.GetToken(ctx, jtiLive)
+	if err != nil || liveTok == nil {
+		t.Fatalf("GetToken live: %v", err)
+	}
+	if liveTok.CertExpiresAt.IsZero() || !liveTok.CertExpiresAt.After(time.Now()) {
+		t.Fatalf("live CertExpiresAt = %s", liveTok.CertExpiresAt)
+	}
+	if _, err := v.ValidateByJTI(ctx, jtiExpired, rawExpired); err == nil || !strings.Contains(err.Error(), "certificate has expired") {
+		t.Fatalf("expired certificate err = %v", err)
 	}
 	if _, err := v.ValidateByJTI(ctx, nonCertClaims.ID, rawNonCert); err != nil {
 		t.Fatalf("non-cert token: %v", err)
@@ -432,7 +458,7 @@ func TestPostgres_TokenCertificateStatus(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RevokeCertificate: %v", err)
 	}
-	liveTok, err := pg.GetToken(ctx, jtiLive)
+	liveTok, err = pg.GetToken(ctx, jtiLive)
 	if err != nil || liveTok == nil || !liveTok.Revoked || liveTok.CertStatus != "revoked" {
 		t.Fatalf("session after RevokeCertificate revoked=%v status=%q err=%v", liveTok != nil && liveTok.Revoked, liveTokCertStatus(liveTok), err)
 	}
@@ -527,5 +553,274 @@ func TestPostgres_EscrowStoreGenerationReplacement(t *testing.T) {
 	got, _, err = pgStore.GetActiveEscrowSet(ctx, orgID, escrow.KeyTypeOrgCA)
 	if err != nil || got == nil || got.ID != second.ID {
 		t.Fatalf("fresh generation is not active: set=%+v err=%v", got, err)
+	}
+}
+
+func storeE2ECert(t *testing.T, pg *PostgresStore, orgID, serial string) {
+	t.Helper()
+	ctx := context.Background()
+	if err := pg.StoreCertificate(ctx, &pkistore.CertRecord{
+		SerialNumber: serial,
+		CertType:     "member",
+		OrgID:        orgID,
+		SubjectCN:    "member",
+		CertPEM:      "test-cert",
+		Status:       "active",
+		IssuedAt:     time.Now().Add(-time.Hour),
+		ExpiresAt:    time.Now().Add(24 * time.Hour),
+	}); err != nil {
+		t.Fatalf("StoreCertificate: %v", err)
+	}
+}
+
+func storeE2EToken(t *testing.T, pg *PostgresStore, jti, subjectHash, serial string, issuedAt time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	if err := pg.StoreToken(ctx, &auth.TokenEntry{
+		JTI:         jti,
+		SubjectHash: subjectHash,
+		JWTHash:     "hash-" + jti,
+		IssuedAt:    issuedAt,
+		ExpiresAt:   time.Now().Add(time.Hour),
+		CertSerial:  serial,
+		Scopes:      []string{"vault:read"},
+	}); err != nil {
+		t.Fatalf("StoreToken %s: %v", jti, err)
+	}
+}
+
+func TestPostgres_RevokeTokensBySubjectKeepNewest_IgnoresRevokedKeepJTI(t *testing.T) {
+	pg := setupPostgresStore(t)
+	ctx := context.Background()
+	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")
+	orgID := "e2e-keepnewest-" + suffix
+	serial := suffix + "s1"
+	subject := "subject-" + suffix
+	storeE2ECert(t, pg, orgID, serial)
+
+	now := time.Now()
+	storeE2EToken(t, pg, "A-"+suffix, subject, serial, now.Add(-3*time.Second))
+	storeE2EToken(t, pg, "B-"+suffix, subject, serial, now.Add(-2*time.Second))
+	storeE2EToken(t, pg, "C-"+suffix, subject, serial, now.Add(-time.Second))
+	if err := pg.RevokeToken(ctx, "A-"+suffix); err != nil {
+		t.Fatalf("RevokeToken A: %v", err)
+	}
+	if _, err := pg.RevokeTokensBySubjectKeepNewest(ctx, orgID, subject, "A-"+suffix, 2); err != nil {
+		t.Fatalf("KeepNewest: %v", err)
+	}
+
+	mustRevoked := func(jti string, want bool) {
+		t.Helper()
+		tok, err := pg.GetToken(ctx, jti)
+		if err != nil || tok == nil {
+			t.Fatalf("GetToken %s: %v", jti, err)
+		}
+		if tok.Revoked != want {
+			t.Fatalf("%s revoked=%v, want %v", jti, tok.Revoked, want)
+		}
+	}
+	mustRevoked("A-"+suffix, true)
+	mustRevoked("B-"+suffix, false)
+	mustRevoked("C-"+suffix, false)
+}
+
+func TestPostgres_PersistAndRetainMachineSession_SerializesAndCaps(t *testing.T) {
+	pg := setupPostgresStore(t)
+	ctx := context.Background()
+	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")
+	orgID := "e2e-machine-retain-" + suffix
+	serial := suffix + "s1"
+	subject := "subject-" + suffix
+	storeE2ECert(t, pg, orgID, serial)
+
+	const n = 8
+	const keep = 2
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	jtis := make([]string, n)
+	errs := make([]error, n)
+	for i := 0; i < n; i++ {
+		jtis[i] = fmt.Sprintf("jti-%s-%d", suffix, i)
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			errs[i] = pg.PersistAndRetainMachineSession(ctx, orgID, subject, &auth.TokenEntry{
+				JTI:         jtis[i],
+				SubjectHash: subject,
+				JWTHash:     "hash-" + jtis[i],
+				IssuedAt:    time.Now(),
+				ExpiresAt:   time.Now().Add(time.Hour),
+				CertSerial:  serial,
+				Scopes:      []string{"vault:read"},
+			}, keep, nil)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	live := 0
+	for i, jti := range jtis {
+		if errs[i] != nil {
+			t.Fatalf("persist %d: %v", i, errs[i])
+		}
+		tok, err := pg.GetToken(ctx, jti)
+		if err != nil || tok == nil {
+			t.Fatalf("GetToken %s: %v", jti, err)
+		}
+		if !tok.Revoked {
+			live++
+		}
+	}
+	if live != keep {
+		t.Fatalf("live tokens = %d, want %d", live, keep)
+	}
+
+	entries, err := pg.GetTokensBySubject(ctx, orgID, subject)
+	if err != nil {
+		t.Fatalf("GetTokensBySubject: %v", err)
+	}
+	liveBySubject := 0
+	for _, e := range entries {
+		if !e.Revoked {
+			liveBySubject++
+		}
+	}
+	if liveBySubject != keep {
+		t.Fatalf("live by subject = %d, want %d", liveBySubject, keep)
+	}
+}
+
+func TestPostgres_PersistAndRetainMachineSession_RetiresExtraSubjects(t *testing.T) {
+	pg := setupPostgresStore(t)
+	ctx := context.Background()
+	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")
+	orgID := "e2e-machine-legacy-" + suffix
+	serial := suffix + "s1"
+	current := "current-" + suffix
+	legacy := "legacy-" + suffix
+	other := "other-" + suffix
+	storeE2ECert(t, pg, orgID, serial)
+	now := time.Now()
+	storeE2EToken(t, pg, "legacy-"+suffix, legacy, serial, now.Add(-time.Second))
+	storeE2EToken(t, pg, "other-"+suffix, other, serial, now.Add(-time.Second))
+
+	newJTI := "new-" + suffix
+	if err := pg.PersistAndRetainMachineSession(ctx, orgID, current, &auth.TokenEntry{
+		JTI:         newJTI,
+		SubjectHash: current,
+		JWTHash:     "hash-" + newJTI,
+		IssuedAt:    now,
+		ExpiresAt:   now.Add(time.Hour),
+		CertSerial:  serial,
+		Scopes:      []string{"vault:read"},
+	}, 2, []string{legacy}); err != nil {
+		t.Fatalf("PersistAndRetain: %v", err)
+	}
+
+	legacyTok, err := pg.GetToken(ctx, "legacy-"+suffix)
+	if err != nil || legacyTok == nil || !legacyTok.Revoked {
+		t.Fatalf("legacy token revoked=%v err=%v", legacyTok != nil && legacyTok.Revoked, err)
+	}
+	otherTok, err := pg.GetToken(ctx, "other-"+suffix)
+	if err != nil || otherTok == nil || otherTok.Revoked {
+		t.Fatal("unrelated subject token was revoked")
+	}
+	newTok, err := pg.GetToken(ctx, newJTI)
+	if err != nil || newTok == nil || newTok.Revoked {
+		t.Fatalf("new token revoked=%v err=%v", newTok != nil && newTok.Revoked, err)
+	}
+}
+
+func TestPostgres_PersistAndRetainMachineSession_RollsBackExpiredAfterLockWait(t *testing.T) {
+	pg := setupPostgresStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")
+	orgID := "e2e-machine-expiry-" + suffix
+	serial := suffix + "s1"
+	subject := "subject-" + suffix
+	storeE2ECert(t, pg, orgID, serial)
+
+	now := time.Now()
+	jtiA := "A-" + suffix
+	jtiB := "B-" + suffix
+	jtiC := "C-" + suffix
+	storeE2EToken(t, pg, jtiA, subject, serial, now.Add(-2*time.Second))
+	storeE2EToken(t, pg, jtiB, subject, serial, now.Add(-time.Second))
+
+	conn, err := pg.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	defer conn.Release()
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, machineSessionAdvisoryLockSQL, orgID, subject); err != nil {
+		t.Fatalf("hold lock: %v", err)
+	}
+
+	expiresAt := time.Now().Add(time.Second)
+	done := make(chan error, 1)
+	go func() {
+		done <- pg.PersistAndRetainMachineSession(ctx, orgID, subject, &auth.TokenEntry{
+			JTI:         jtiC,
+			SubjectHash: subject,
+			JWTHash:     "hash-" + jtiC,
+			IssuedAt:    time.Now(),
+			ExpiresAt:   expiresAt,
+			CertSerial:  serial,
+			Scopes:      []string{"vault:read"},
+		}, 2, nil)
+	}()
+
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for {
+		var waiters int
+		if err := pg.pool.QueryRow(ctx, `SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`).Scan(&waiters); err != nil {
+			t.Fatalf("pg_locks: %v", err)
+		}
+		if waiters > 0 {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatal("replacement did not wait on the advisory lock")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if wait := time.Until(expiresAt) + 300*time.Millisecond; wait > 0 {
+		time.Sleep(wait)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatalf("release lock: %v", err)
+	}
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expired replacement was committed")
+		}
+	case <-ctx.Done():
+		t.Fatal("PersistAndRetain hung waiting for the subject lock")
+	}
+
+	mustLive := func(jti string) {
+		t.Helper()
+		tok, err := pg.GetToken(ctx, jti)
+		if err != nil || tok == nil || tok.Revoked {
+			t.Fatalf("%s revoked=%v err=%v tok=%v", jti, tok != nil && tok.Revoked, err, tok != nil)
+		}
+	}
+	mustLive(jtiA)
+	mustLive(jtiB)
+	gone, err := pg.GetToken(ctx, jtiC)
+	if err != nil {
+		t.Fatalf("GetToken C: %v", err)
+	}
+	if gone != nil {
+		t.Fatalf("expired replacement remained in token_registry: revoked=%v", gone.Revoked)
 	}
 }

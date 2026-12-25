@@ -134,6 +134,32 @@ the same durable CA.
 The Deployment uses `maxUnavailable: 0`, `maxSurge: 1`, a five-second pre-stop
 drain, and a PodDisruptionBudget with `minAvailable: 1`.
 
+Machine sessions are scoped to one `(app, env)` tuple. Reissue keeps at most
+two live tokens for that tuple (so EnvSync API and MCP can each hold one) and
+revokes this app's released app-only legacy subject (`workload:org:app`).
+Other environment bindings of the same app stay live. To retire credentials
+for the whole app, revoke those other bindings by JTI or subject hash; do not
+expect a single env-bound reissue to sweep them.
+
+Current subjects use the `workload.v2:` prefix with length-prefixed
+components. Tokens issued by PR #74 through `981d7d14` used length-prefixed
+`workload:` subjects. Reissue does not retire those intermediate credentials:
+that encoding collides with another app's released app-only legacy subject
+(org `1`, app `app`, empty env is `workload:1:1:3:app:0:`, which is also app
+`1:3:app:0:`). Drain them operationally (revoke by JTI or subject hash) or
+wait for expiry.
+
+Machine-session rotation is not a single retirement boundary while mixed
+issuers share PostgreSQL. Head persist+retain takes a per-subject advisory
+lock and revokes the released app-only legacy hash; a still-running base
+replica inserts with `StoreToken` and does not take that lock, so it can mint
+a live legacy credential after a head sweep. Drain every old issuer before
+the final head rotation. A rollback to the previous issuer must separately
+revoke length-prefixed head credentials; base rotation only targets the
+app-only hash. After rollback to `981d7d14`, also revoke `workload.v2:`
+credentials. Code cannot close this without rejecting the old insert path,
+which would block mixed rollout and rollback.
+
 ## Validate two-replica behavior
 
 The Docker E2E stack runs two miniKMS containers with identical secrets and

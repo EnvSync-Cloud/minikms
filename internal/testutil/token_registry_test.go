@@ -10,6 +10,79 @@ import (
 	"github.com/envsync-cloud/minikms/internal/pkistore"
 )
 
+func TestMockPolicyStore_ExpiredReplacementLeavesExistingLive(t *testing.T) {
+	ctx := context.Background()
+	reg := NewMockTokenRegistry()
+	policy := NewMockPolicyStore()
+	policy.BindTokenRegistry(reg)
+
+	live := &auth.TokenEntry{
+		JTI: "live-1", SubjectHash: "current", JWTHash: "h1",
+		IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), CertSerial: "s1",
+	}
+	if err := policy.PersistAndRetainMachineSession(ctx, "org-1", "current", live, 2, nil); err != nil {
+		t.Fatalf("seed current: %v", err)
+	}
+	extra := &auth.TokenEntry{
+		JTI: "legacy-1", SubjectHash: "legacy", JWTHash: "h2",
+		IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), CertSerial: "s1",
+	}
+	if err := policy.PersistAndRetainMachineSession(ctx, "org-1", "legacy", extra, 2, nil); err != nil {
+		t.Fatalf("seed extra: %v", err)
+	}
+
+	expired := &auth.TokenEntry{
+		JTI: "expired-1", SubjectHash: "current", JWTHash: "h3",
+		IssuedAt: time.Now(), ExpiresAt: time.Now().Add(-time.Second), CertSerial: "s1",
+	}
+	if err := policy.PersistAndRetainMachineSession(ctx, "org-1", "current", expired, 1, []string{"legacy"}); err == nil {
+		t.Fatal("expired replacement was accepted")
+	}
+
+	got, err := reg.GetToken(ctx, "live-1")
+	if err != nil || got == nil || got.Revoked {
+		t.Fatalf("live token mutated: %+v err=%v", got, err)
+	}
+	got, err = reg.GetToken(ctx, "legacy-1")
+	if err != nil || got == nil || got.Revoked {
+		t.Fatalf("extra-subject token mutated: %+v err=%v", got, err)
+	}
+	got, err = reg.GetToken(ctx, "expired-1")
+	if err != nil {
+		t.Fatalf("GetToken expired-1: %v", err)
+	}
+	if got != nil {
+		t.Fatalf("expired replacement was stored: %+v", got)
+	}
+}
+
+func TestMockPolicyStore_PersistAndRetainIsVisibleToRegistry(t *testing.T) {
+	ctx := context.Background()
+	reg := NewMockTokenRegistry()
+	policy := NewMockPolicyStore()
+	policy.BindTokenRegistry(reg)
+
+	entry := &auth.TokenEntry{
+		JTI:         "jti-1",
+		SubjectHash: "subject-1",
+		JWTHash:     "hash-1",
+		IssuedAt:    time.Now(),
+		ExpiresAt:   time.Now().Add(time.Hour),
+		CertSerial:  "serial-1",
+		Scopes:      []string{"vault:read"},
+	}
+	if err := policy.PersistAndRetainMachineSession(ctx, "org-1", "subject-1", entry, 2, nil); err != nil {
+		t.Fatalf("PersistAndRetain: %v", err)
+	}
+	got, err := reg.GetToken(ctx, "jti-1")
+	if err != nil || got == nil {
+		t.Fatalf("GetToken = %+v err=%v", got, err)
+	}
+	if got.JWTHash != "hash-1" || got.Revoked {
+		t.Fatalf("registry entry = %+v", got)
+	}
+}
+
 func TestMockTokenRegistry_GetTokenReadsCertificateStatus(t *testing.T) {
 	ctx := context.Background()
 	reg := NewMockTokenRegistry()

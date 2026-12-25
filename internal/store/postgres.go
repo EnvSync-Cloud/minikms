@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sort"
 	"sync"
 	"time"
 
@@ -44,6 +45,69 @@ type VaultEntry struct {
 var ErrVaultSourceNotCurrent = errors.New("vault source is no longer the latest live version")
 
 const vaultAdvisoryLockSQL = `SELECT pg_advisory_xact_lock(hashtextextended('minikms:vault:' || $1 || ':' || $2 || ':' || $3 || ':' || $4 || ':' || $5, 0))`
+
+// machineSessionAdvisoryLockSQL serializes persist+retain for one org+subject
+// across replicas. The lock is transaction-scoped and released on commit or
+// rollback. $1 is org_id, $2 is subject_hash.
+const machineSessionAdvisoryLockSQL = `SELECT pg_advisory_xact_lock(hashtextextended('minikms:machine-session:' || $1 || ':' || $2, 0))`
+
+const insertTokenRegistrySQL = `INSERT INTO token_registry (jti, subject_hash, jwt_hash, issued_at, expires_at, revoked, cert_serial, scopes)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`
+
+// revokeTokensBySubjectKeepNewestSQL keeps at most $4 live tokens for a
+// subject. $3 (keepJTI) occupies a slot only when it is currently live, so a
+// revoked keepJTI cannot displace newer sessions. Liveness uses
+// clock_timestamp() so a replacement that expired while waiting on the
+// subject advisory lock is not treated as live (NOW() is transaction start).
+const revokeTokensBySubjectKeepNewestSQL = `WITH live AS (
+			SELECT t.jti, t.issued_at
+			FROM token_registry AS t
+			INNER JOIN certificates AS c ON c.serial_number = t.cert_serial
+			WHERE c.org_id = $1
+			  AND t.subject_hash = $2
+			  AND t.revoked = FALSE
+			  AND t.expires_at > clock_timestamp()
+			  AND c.expires_at > clock_timestamp()
+			  AND c.status = 'active'
+		),
+		keepers AS (
+			SELECT jti FROM live WHERE jti = $3
+			UNION
+			SELECT jti FROM (
+				SELECT live.jti
+				FROM live
+				WHERE live.jti <> $3
+				ORDER BY live.issued_at DESC, live.jti DESC
+				LIMIT GREATEST($4::int - (SELECT COUNT(*)::int FROM live WHERE jti = $3), 0)
+			) newest_others
+		)
+		UPDATE token_registry AS t
+		SET revoked = TRUE
+		WHERE t.jti IN (SELECT live.jti FROM live)
+		  AND NOT EXISTS (SELECT 1 FROM keepers k WHERE k.jti = t.jti)`
+
+const revokeTokensBySubjectExceptSQL = `UPDATE token_registry AS t
+		 SET revoked = TRUE
+		 FROM certificates AS c
+		 WHERE t.cert_serial = c.serial_number
+		   AND c.org_id = $1
+		   AND t.subject_hash = $2
+		   AND t.jti <> $3
+		   AND t.revoked = FALSE
+		   AND t.expires_at > NOW()`
+
+// machineSessionReplacementLiveSQL is the post-lock check that the inserted
+// replacement is still usable. clock_timestamp() is wall-clock time; NOW()
+// would still accept a token that expired during pg_advisory_xact_lock.
+// Validation also rejects an expired backing certificate, so that expiry is
+// part of liveness here. No row or revoked=true rolls the transaction back.
+const machineSessionReplacementLiveSQL = `SELECT t.revoked
+		 FROM token_registry t
+		 INNER JOIN certificates c ON c.serial_number = t.cert_serial
+		 WHERE t.jti = $1
+		   AND t.expires_at > clock_timestamp()
+		   AND c.expires_at > clock_timestamp()
+		   AND c.status = 'active'`
 
 func vaultEnvLockKey(envTypeID *string) string {
 	if envTypeID == nil {
@@ -301,9 +365,7 @@ func (s *PostgresStore) BootstrapGrantUsed(ctx context.Context, orgID string) (b
 }
 
 func (s *PostgresStore) StoreToken(ctx context.Context, entry *auth.TokenEntry) error {
-	_, err := s.pool.Exec(ctx,
-		`INSERT INTO token_registry (jti, subject_hash, jwt_hash, issued_at, expires_at, revoked, cert_serial, scopes)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+	_, err := s.pool.Exec(ctx, insertTokenRegistrySQL,
 		entry.JTI, entry.SubjectHash, entry.JWTHash, entry.IssuedAt, entry.ExpiresAt, entry.Revoked, entry.CertSerial, entry.Scopes)
 	return err
 }
@@ -313,7 +375,8 @@ func (s *PostgresStore) GetToken(ctx context.Context, jti string) (*auth.TokenEn
 		`SELECT t.jti, t.subject_hash, t.jwt_hash, t.issued_at, t.expires_at, t.revoked,
 		        COALESCE(t.cert_serial, ''),
 		        COALESCE(c.status, ''),
-		        COALESCE(t.scopes, '{}')
+		        COALESCE(t.scopes, '{}'),
+		        c.expires_at
 		 FROM token_registry t
 		 LEFT JOIN certificates c
 		   ON COALESCE(t.cert_serial, '') <> ''
@@ -321,12 +384,16 @@ func (s *PostgresStore) GetToken(ctx context.Context, jti string) (*auth.TokenEn
 		 WHERE t.jti = $1`, jti)
 
 	var e auth.TokenEntry
-	err := row.Scan(&e.JTI, &e.SubjectHash, &e.JWTHash, &e.IssuedAt, &e.ExpiresAt, &e.Revoked, &e.CertSerial, &e.CertStatus, &e.Scopes)
+	var certExp *time.Time
+	err := row.Scan(&e.JTI, &e.SubjectHash, &e.JWTHash, &e.IssuedAt, &e.ExpiresAt, &e.Revoked, &e.CertSerial, &e.CertStatus, &e.Scopes, &certExp)
 	if err == pgx.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if certExp != nil {
+		e.CertExpiresAt = *certExp
 	}
 	return &e, nil
 }
@@ -1362,6 +1429,7 @@ func (s *PostgresStore) UpsertOrgSecurityPolicy(ctx context.Context, policy *Org
 
 // GetTokensBySubject returns unexpired tokens for a subject in one org.
 // token_registry has no org column; the minting certificate supplies it.
+// Revoked unexpired rows are included so ListSessions can report them.
 func (s *PostgresStore) GetTokensBySubject(ctx context.Context, orgID, subjectHash string) ([]*auth.TokenEntry, error) {
 	if orgID == "" || subjectHash == "" {
 		return nil, fmt.Errorf("org_id and subject_hash are required")
@@ -1410,4 +1478,111 @@ func (s *PostgresStore) RevokeTokensBySubject(ctx context.Context, orgID, subjec
 		return 0, err
 	}
 	return int(tag.RowsAffected()), nil
+}
+
+// RevokeTokensBySubjectExcept revokes unexpired tokens for a subject in one org
+// except keepJTI. An empty keepJTI revokes the full subject set.
+func (s *PostgresStore) RevokeTokensBySubjectExcept(ctx context.Context, orgID, subjectHash, keepJTI string) (int, error) {
+	if keepJTI == "" {
+		return s.RevokeTokensBySubject(ctx, orgID, subjectHash)
+	}
+	if orgID == "" || subjectHash == "" {
+		return 0, fmt.Errorf("org_id and subject_hash are required")
+	}
+	tag, err := s.pool.Exec(ctx, revokeTokensBySubjectExceptSQL, orgID, subjectHash, keepJTI)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+// RevokeTokensBySubjectKeepNewest revokes unexpired tokens for a subject in one
+// org until at most keep live tokens remain. keepJTI is retained only when it
+// is still live. Oldest live tokens are revoked first.
+func (s *PostgresStore) RevokeTokensBySubjectKeepNewest(ctx context.Context, orgID, subjectHash, keepJTI string, keep int) (int, error) {
+	if keep < 1 {
+		keep = 1
+	}
+	if keepJTI == "" {
+		if keep == 1 {
+			return s.RevokeTokensBySubject(ctx, orgID, subjectHash)
+		}
+		return 0, fmt.Errorf("keep_jti is required")
+	}
+	if orgID == "" || subjectHash == "" {
+		return 0, fmt.Errorf("org_id and subject_hash are required")
+	}
+	tag, err := s.pool.Exec(ctx, revokeTokensBySubjectKeepNewestSQL, orgID, subjectHash, keepJTI, keep)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+// PersistAndRetainMachineSession inserts entry and enforces the live-token cap
+// for subjectHash in one transaction. An advisory lock on org+subject serializes
+// overlapping issuances across replicas. extraSubjectHashes are fully revoked
+// in the same transaction (legacy encodings). Any error rolls back the insert
+// and leaves preexisting live tokens unchanged. A successful call never leaves
+// keepJTI revoked.
+//
+// Mixed-version issuers that still call StoreToken do not take this lock, so a
+// base replica can insert a legacy-subject credential after a head sweep.
+// Drain old issuers before treating rotation as complete. A rollback to the
+// previous issuer must separately revoke length-prefixed head credentials
+// (workload.v2: today; also the 981d7d14 workload: length-prefixed form);
+// base rotation only targets the released app-only subject hash.
+func (s *PostgresStore) PersistAndRetainMachineSession(ctx context.Context, orgID, subjectHash string, entry *auth.TokenEntry, keep int, extraSubjectHashes []string) error {
+	if orgID == "" || subjectHash == "" || entry == nil || entry.JTI == "" {
+		return fmt.Errorf("machine session persist fields are required")
+	}
+	if keep < 1 {
+		keep = 1
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	for _, h := range uniqueSortedHashes(subjectHash, extraSubjectHashes) {
+		if _, err := tx.Exec(ctx, machineSessionAdvisoryLockSQL, orgID, h); err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.Exec(ctx, insertTokenRegistrySQL,
+		entry.JTI, entry.SubjectHash, entry.JWTHash, entry.IssuedAt, entry.ExpiresAt, entry.Revoked, entry.CertSerial, entry.Scopes); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(ctx, revokeTokensBySubjectKeepNewestSQL, orgID, subjectHash, entry.JTI, keep); err != nil {
+		return err
+	}
+
+	seen := map[string]struct{}{subjectHash: {}}
+	extras := append([]string(nil), extraSubjectHashes...)
+	sort.Strings(extras)
+	for _, h := range extras {
+		if h == "" {
+			continue
+		}
+		if _, ok := seen[h]; ok {
+			continue
+		}
+		seen[h] = struct{}{}
+		if _, err := tx.Exec(ctx, revokeTokensBySubjectExceptSQL, orgID, h, entry.JTI); err != nil {
+			return err
+		}
+	}
+
+	var revoked bool
+	err = tx.QueryRow(ctx, machineSessionReplacementLiveSQL, entry.JTI).Scan(&revoked)
+	if errors.Is(err, pgx.ErrNoRows) || revoked {
+		return fmt.Errorf("issued machine session is no longer live")
+	}
+	if err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }

@@ -201,7 +201,7 @@ func (c *chain) authenticate(ctx context.Context, fullMethod string) (context.Co
 	if err != nil || entry == nil {
 		return nil, status.Error(codes.Unauthenticated, "unauthenticated")
 	}
-	return authn.WithPrincipal(ctx, authn.Principal{
+	principal := authn.Principal{
 		TenantID:   tenantID,
 		ActorID:    actorID,
 		Role:       claims.Role,
@@ -210,7 +210,24 @@ func (c *chain) authenticate(ctx context.Context, fullMethod string) (context.Co
 		AppID:      claims.App,
 		EnvID:      claims.Env,
 		CertSerial: claims.CertSerial,
-	}), nil
+	}
+	if principal.Kind == authn.KindMachine && principal.EnvID != "" && rawKMSMethod(fullMethod) {
+		return nil, status.Error(codes.PermissionDenied, "permission denied")
+	}
+	return authn.WithPrincipal(ctx, principal), nil
+}
+
+func rawKMSMethod(fullMethod string) bool {
+	switch fullMethod {
+	case pb.KMSService_Encrypt_FullMethodName,
+		pb.KMSService_Decrypt_FullMethodName,
+		pb.KMSService_BatchEncrypt_FullMethodName,
+		pb.KMSService_BatchDecrypt_FullMethodName,
+		pb.KMSService_ReEncrypt_FullMethodName:
+		return true
+	default:
+		return false
+	}
 }
 
 func bearerToken(ctx context.Context) (string, error) {
