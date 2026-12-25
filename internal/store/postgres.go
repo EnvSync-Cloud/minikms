@@ -1529,7 +1529,8 @@ func (s *PostgresStore) RevokeTokensBySubjectKeepNewest(ctx context.Context, org
 // Mixed-version issuers that still call StoreToken do not take this lock, so a
 // base replica can insert a legacy-subject credential after a head sweep.
 // Drain old issuers before treating rotation as complete. A rollback to the
-// previous issuer must separately revoke length-prefixed head credentials;
+// previous issuer must separately revoke length-prefixed head credentials
+// (workload.v2: today; also the 981d7d14 workload: length-prefixed form);
 // base rotation only targets the released app-only subject hash.
 func (s *PostgresStore) PersistAndRetainMachineSession(ctx context.Context, orgID, subjectHash string, entry *auth.TokenEntry, keep int, extraSubjectHashes []string) error {
 	if orgID == "" || subjectHash == "" || entry == nil || entry.JTI == "" {

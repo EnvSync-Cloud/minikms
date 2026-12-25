@@ -809,11 +809,20 @@ func (s *SessionService) issueMachineSession(ctx context.Context, memberID, orgI
 	return s.issueSessionToken(ctx, memberID, orgID, "machine", certSerial, granted, authn.KindMachine, appID, envID, capExpiry, retention)
 }
 
+// machineSessionSubjectPrefix is the outer prefix for length-prefixed workload
+// subjects. It is not "workload:" because that namespace is the released
+// colon-joined encoding. Org "1", app "app", empty env would otherwise be
+// "workload:1:1:3:app:0:", which is also the app-only legacy subject of app
+// "1:3:app:0:". No legacy subject can start with this prefix, and this prefix
+// cannot be produced as a legacy subject (legacy strings always start with
+// "workload:" followed by the raw org id).
+const machineSessionSubjectPrefix = "workload.v2:"
+
 // machineSessionSubject encodes org, app, and env as a length-prefixed tuple so
 // (appID="app", envID="prod") and (appID="app:prod", envID="") stay distinct.
 // Empty envID (EnvSync #373, app_id "flagsmith-server-key") is length 0.
 func machineSessionSubject(orgID, appID, envID string) string {
-	return "workload:" + encodeSubjectPart(orgID) + ":" + encodeSubjectPart(appID) + ":" + encodeSubjectPart(envID)
+	return machineSessionSubjectPrefix + encodeSubjectPart(orgID) + ":" + encodeSubjectPart(appID) + ":" + encodeSubjectPart(envID)
 }
 
 func encodeSubjectPart(s string) string {
@@ -843,6 +852,12 @@ func legacyMachineSessionSubject(orgID, appID, envID string) string {
 // reissue still revokes every live app-only token for this app in this org.
 // Environment-qualified legacy tokens stay live until they expire or an
 // operator revokes them by JTI or by that subject hash.
+//
+// Intermediate length-prefixed subjects issued under the "workload:" prefix
+// (PR #74 through 981d7d14) are not retired here. That encoding collides with
+// another app's released app-only legacy subject (org "1", app "app" empty env
+// is "workload:1:1:3:app:0:", which is also app "1:3:app:0:"). Operators
+// revoke those credentials by JTI or subject hash, or wait for expiry.
 func legacyMachineSessionSubjectHashes(orgID, appID, envID string) []string {
 	current := auth.HashSubject(machineSessionSubject(orgID, appID, envID))
 	seen := map[string]struct{}{current: {}}
@@ -907,6 +922,11 @@ func (s *SessionService) requireActiveBackingCert(ctx context.Context, serial st
 // service principal. Member and user sessions cannot issue one. Identity and
 // certificate serial come from the caller, not from the request.
 //
+// Machine sessions are scoped to one (app, env) tuple. Reissue keeps at most
+// maxConcurrentMachineSessions live tokens for that tuple and revokes this
+// app's released app-only legacy subject. Other environment bindings of the
+// same app stay live; operators revoke those by JTI or subject hash.
+//
 // Mixed-version issuers that share PostgreSQL are not a single retirement
 // boundary: drain old issuers before the final head rotation, and revoke
 // length-prefixed credentials separately after rollback. See
@@ -952,8 +972,9 @@ func (s *SessionService) issueSessionToken(ctx context.Context, memberID, orgID,
 	if retention != nil {
 		// Machine workload subjects are exempt from the numeric org
 		// MaxSessionTokens cap so EnvSync API and MCP can each hold a live
-		// token (maxConcurrentMachineSessions). MaxSessionTokens < 1 still
-		// disables issuance.
+		// token (maxConcurrentMachineSessions). The exemption is this
+		// ForCaller retention path, not a subject-string prefix match.
+		// MaxSessionTokens < 1 still disables issuance.
 		if policy.MaxSessionTokens < 1 {
 			return nil, NewDomainError(ErrorResourceExhausted, "maximum active sessions reached", nil)
 		}
@@ -983,7 +1004,11 @@ func (s *SessionService) issueSessionToken(ctx context.Context, memberID, orgID,
 	now := time.Now()
 	expiresAt := now.Add(ttl)
 	if !capExpiry.IsZero() && capExpiry.Before(expiresAt) {
-		expiresAt = capExpiry
+		// jwt.NewNumericDate signs exp in whole seconds. Truncate the cap
+		// before the guard and persist that same instant so a cert that
+		// expires later in the current second cannot mint an already-expired
+		// JWT (which would still run retention against older live tokens).
+		expiresAt = capExpiry.Truncate(time.Second)
 	}
 	if !expiresAt.After(now) {
 		return nil, NewDomainError(ErrorUnauthenticated, "certificate authentication failed",

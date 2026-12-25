@@ -317,6 +317,10 @@ func (m *mockPolicyStore) PersistAndRetainMachineSession(_ context.Context, orgI
 	unlock := m.lockSubject(orgID, subjectHash)
 	defer unlock()
 
+	if !entry.ExpiresAt.After(time.Now()) {
+		return fmt.Errorf("issued machine session is no longer live")
+	}
+
 	if m.registry != nil {
 		m.registry.mu.Lock()
 		storeErr := m.registry.storeErr
@@ -799,6 +803,19 @@ func jwtSubject(t *testing.T, token string) string {
 	return sub
 }
 
+func jwtExpUnix(t *testing.T, token string) int64 {
+	t.Helper()
+	claims := jwt.MapClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(token, claims); err != nil {
+		t.Fatal(err)
+	}
+	exp, ok := claims["exp"].(float64)
+	if !ok {
+		t.Fatalf("token exp = %T", claims["exp"])
+	}
+	return int64(exp)
+}
+
 func machineServicePrincipal(orgID, certSerial string) context.Context {
 	return authn.WithPrincipal(context.Background(), authn.Principal{
 		TenantID:   orgID,
@@ -1014,6 +1031,56 @@ func TestIssueMachineSessionForCaller_BackingCertificate(t *testing.T) {
 		}
 		if resp.ExpiresAt.After(certExpiry) {
 			t.Fatalf("session exp %s is after certificate exp %s", resp.ExpiresAt, certExpiry)
+		}
+	})
+	t.Run("rejects_cert_expiring_later_in_current_second", func(t *testing.T) {
+		svc, registry, certStore, policyStore := setupTestSessionService(t)
+		storeActiveMemberCert(t, certStore, "org-1", "abc123")
+		linkMachineSessionStores(registry, policyStore, "org-1")
+		ctx := machineServicePrincipal("org-1", "abc123")
+		first, err := svc.IssueMachineSessionForCaller(ctx, "app-1", "", []string{"vault:read"})
+		if err != nil {
+			t.Fatalf("first issue: %v", err)
+		}
+		for {
+			now := time.Now()
+			if now.Sub(now.Truncate(time.Second)) < 400*time.Millisecond {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		certStore.certs["abc123"].ExpiresAt = time.Now().Add(200 * time.Millisecond)
+		if _, err := svc.IssueMachineSessionForCaller(ctx, "app-1", "", []string{"vault:read"}); err == nil {
+			t.Fatal("cert expiring later in the current second issued a machine session")
+		} else {
+			assertErrorKind(t, err, ErrorUnauthenticated)
+		}
+		if !machineSessionValid(t, svc, first.SessionToken) {
+			t.Fatal("failed current-second mint revoked the existing live token")
+		}
+	})
+	t.Run("stores_whole_second_capped_expiry", func(t *testing.T) {
+		svc, _, certStore, policyStore := setupTestSessionService(t)
+		storeActiveMemberCert(t, certStore, "org-1", "abc123")
+		certExpiry := time.Now().Add(2 * time.Minute).Add(350 * time.Millisecond)
+		certStore.certs["abc123"].ExpiresAt = certExpiry
+		policyStore.mu.Lock()
+		policyStore.policies["org-1"] = &store.OrgSecurityPolicy{
+			OrgID:              "org-1",
+			SessionDurationSec: 3600,
+			MaxSessionTokens:   10,
+		}
+		policyStore.mu.Unlock()
+		resp, err := svc.IssueMachineSessionForCaller(machineServicePrincipal("org-1", "abc123"), "app-1", "", []string{"vault:read"})
+		if err != nil {
+			t.Fatalf("IssueMachineSessionForCaller: %v", err)
+		}
+		want := certExpiry.Truncate(time.Second)
+		if !resp.ExpiresAt.Equal(want) {
+			t.Fatalf("ExpiresAt = %s, want truncated %s", resp.ExpiresAt, want)
+		}
+		if got := jwtExpUnix(t, resp.SessionToken); got != want.Unix() {
+			t.Fatalf("jwt exp = %d, want %d", got, want.Unix())
 		}
 	})
 }
@@ -1235,9 +1302,26 @@ func TestMachineSessionSubject_NoDelimiterCollision(t *testing.T) {
 	if a == legacyMachineSessionSubject("org", "app", "prod") {
 		t.Fatal("length-prefixed encoding matched the legacy delimiter encoding")
 	}
+	if !strings.HasPrefix(a, machineSessionSubjectPrefix) {
+		t.Fatalf("new subject %q missing prefix %q", a, machineSessionSubjectPrefix)
+	}
+	if strings.HasPrefix(machineSessionSubjectPrefix, "workload:") {
+		t.Fatal("new prefix must not start with the legacy workload: namespace")
+	}
+	if strings.HasPrefix(legacyMachineSessionSubject("org", "app", "prod"), machineSessionSubjectPrefix) {
+		t.Fatal("a legacy subject starts with the new prefix")
+	}
 	envsync := machineSessionSubject("org-1", "flagsmith-server-key", "")
 	if !strings.HasSuffix(envsync, "20:flagsmith-server-key:0:") {
 		t.Fatalf("EnvSync #373 subject = %q, want suffix %q", envsync, "20:flagsmith-server-key:0:")
+	}
+	intermediate := intermediateHeadMachineSessionSubject("1", "app", "")
+	foreignLegacy := legacyMachineSessionSubject("1", "1:3:app:0:", "")
+	if intermediate != foreignLegacy {
+		t.Fatalf("981d7d14 encoding %q should equal foreign legacy %q", intermediate, foreignLegacy)
+	}
+	if machineSessionSubject("1", "app", "") == foreignLegacy {
+		t.Fatalf("new encoding still collides with foreign legacy %q", foreignLegacy)
 	}
 	appOnly := auth.HashSubject(legacyMachineSessionSubject("org", "app", ""))
 	envQualified := auth.HashSubject(legacyMachineSessionSubject("org", "app", "prod"))
@@ -1339,6 +1423,80 @@ func TestIssueMachineSessionForCaller_DoesNotRetireForeignAppOnlyLegacy(t *testi
 	}
 	if !machineSessionValid(t, svc, issued.SessionToken) {
 		t.Fatal("new env-bound token is not valid")
+	}
+}
+
+func intermediateHeadMachineSessionSubject(orgID, appID, envID string) string {
+	return "workload:" + encodeSubjectPart(orgID) + ":" + encodeSubjectPart(appID) + ":" + encodeSubjectPart(envID)
+}
+
+func TestIssueMachineSessionForCaller_NewPrefixDoesNotRevokeForeignLengthPrefixedLegacy(t *testing.T) {
+	svc, registry, certStore, policyStore := setupTestSessionService(t)
+	storeActiveMemberCert(t, certStore, "1", "abc123")
+	linkMachineSessionStores(registry, policyStore, "1")
+	ctx := context.Background()
+
+	foreign, err := svc.IssueMachineSession(ctx, legacyMachineSessionSubject("1", "1:3:app:0:", ""), "1", "abc123", "1:3:app:0:", "", []string{"vault:read"})
+	if err != nil {
+		t.Fatalf("foreign length-prefixed legacy: %v", err)
+	}
+	ownAppOnly, err := svc.IssueMachineSession(ctx, legacyMachineSessionSubject("1", "app", ""), "1", "abc123", "app", "", []string{"vault:read"})
+	if err != nil {
+		t.Fatalf("own app-only legacy: %v", err)
+	}
+
+	issued, err := svc.IssueMachineSessionForCaller(machineServicePrincipal("1", "abc123"), "app", "", []string{"vault:read"})
+	if err != nil {
+		t.Fatalf("reissue: %v", err)
+	}
+	if got, want := jwtSubject(t, issued.SessionToken), machineSessionSubject("1", "app", ""); got != want {
+		t.Fatalf("subject = %q, want %q", got, want)
+	}
+	if jwtSubject(t, issued.SessionToken) == jwtSubject(t, foreign.SessionToken) {
+		t.Fatal("new subject reused the foreign app's legacy app-only subject")
+	}
+	if !machineSessionValid(t, svc, foreign.SessionToken) {
+		t.Fatal("issuing org \"1\" app \"app\" revoked the legacy app-only token of app \"1:3:app:0:\"")
+	}
+	if machineSessionValid(t, svc, ownAppOnly.SessionToken) {
+		t.Fatal("this app's released app-only legacy subject was not retired")
+	}
+	if !machineSessionValid(t, svc, issued.SessionToken) {
+		t.Fatal("new token is not valid")
+	}
+
+	foreignIssued, err := svc.IssueMachineSessionForCaller(machineServicePrincipal("1", "abc123"), "1:3:app:0:", "", []string{"vault:read"})
+	if err != nil {
+		t.Fatalf("foreign reissue: %v", err)
+	}
+	if !machineSessionValid(t, svc, issued.SessionToken) {
+		t.Fatal("issuing app \"1:3:app:0:\" revoked org \"1\" app \"app\" current token via legacy retirement")
+	}
+	if !machineSessionValid(t, svc, foreignIssued.SessionToken) {
+		t.Fatal("foreign app's new token is not valid")
+	}
+}
+
+func TestIssueMachineSessionForCaller_DoesNotRetireIntermediateHeadEncoding(t *testing.T) {
+	svc, registry, certStore, policyStore := setupTestSessionService(t)
+	storeActiveMemberCert(t, certStore, "org-1", "abc123")
+	linkMachineSessionStores(registry, policyStore, "org-1")
+	ctx := context.Background()
+
+	intermediate, err := svc.IssueMachineSession(ctx, intermediateHeadMachineSessionSubject("org-1", "app-1", ""), "org-1", "abc123", "app-1", "", []string{"vault:read"})
+	if err != nil {
+		t.Fatalf("intermediate head token: %v", err)
+	}
+
+	issued, err := svc.IssueMachineSessionForCaller(machineServicePrincipal("org-1", "abc123"), "app-1", "", []string{"vault:read"})
+	if err != nil {
+		t.Fatalf("reissue: %v", err)
+	}
+	if !machineSessionValid(t, svc, intermediate.SessionToken) {
+		t.Fatal("981d7d14 workload: length-prefixed token was auto-retired; that encoding collides with another app")
+	}
+	if !machineSessionValid(t, svc, issued.SessionToken) {
+		t.Fatal("new token is not valid")
 	}
 }
 
@@ -1446,6 +1604,49 @@ func TestIssueMachineSessionForCaller_ConcurrentIssuanceKeepsLiveTokens(t *testi
 		if e.Revoked {
 			t.Fatal("live snapshot contained a revoked token")
 		}
+	}
+}
+
+func TestMockPolicyStore_ExpiredReplacementLeavesExistingLive(t *testing.T) {
+	policy := newMockPolicyStore()
+	registry := newMockTokenRegistry()
+	linkMachineSessionStores(registry, policy, "org-1")
+	now := time.Now()
+	current := auth.HashSubject("current")
+	legacy := auth.HashSubject("legacy")
+	live := &auth.TokenEntry{
+		JTI: "live-1", SubjectHash: current, JWTHash: "h1",
+		IssuedAt: now, ExpiresAt: now.Add(time.Hour),
+	}
+	extra := &auth.TokenEntry{
+		JTI: "legacy-1", SubjectHash: legacy, JWTHash: "h2",
+		IssuedAt: now, ExpiresAt: now.Add(time.Hour),
+	}
+	policy.addToken("org-1", current, live)
+	policy.addToken("org-1", legacy, extra)
+	registry.mu.Lock()
+	registry.tokens[live.JTI] = live
+	registry.tokens[extra.JTI] = extra
+	registry.mu.Unlock()
+
+	expired := &auth.TokenEntry{
+		JTI: "expired-1", SubjectHash: current, JWTHash: "h3",
+		IssuedAt: now, ExpiresAt: now.Add(-time.Second),
+	}
+	if err := policy.PersistAndRetainMachineSession(context.Background(), "org-1", current, expired, 1, []string{legacy}); err == nil {
+		t.Fatal("expired replacement was accepted")
+	}
+	if live.Revoked {
+		t.Fatal("expired replacement revoked the preexisting current-subject token")
+	}
+	if extra.Revoked {
+		t.Fatal("expired replacement revoked the extra-subject token")
+	}
+	registry.mu.RLock()
+	_, stored := registry.tokens["expired-1"]
+	registry.mu.RUnlock()
+	if stored {
+		t.Fatal("expired replacement was stored in the registry")
 	}
 }
 

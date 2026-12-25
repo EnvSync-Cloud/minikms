@@ -813,6 +813,9 @@ func (m *MockPolicyStore) PersistAndRetainMachineSession(_ context.Context, orgI
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !entry.ExpiresAt.After(time.Now()) {
+		return fmt.Errorf("issued machine session is no longer live")
+	}
 	cp := *entry
 	ptr := &cp
 	key := mockScopedTokenKey(orgID, subjectHash)
