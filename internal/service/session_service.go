@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -39,10 +40,15 @@ type SessionPolicyStore interface {
 	// orgID except keepJTI. An empty keepJTI revokes the full subject set.
 	RevokeTokensBySubjectExcept(ctx context.Context, orgID, subjectHash, keepJTI string) (int, error)
 	// RevokeTokensBySubjectKeepNewest revokes unexpired tokens for subjectHash
-	// in orgID until at most keep live tokens remain. keepJTI is always
-	// retained. Oldest live tokens are revoked first. keep <= 1 keeps only
-	// keepJTI.
+	// in orgID until at most keep live tokens remain. keepJTI is retained only
+	// when it is still live. Oldest live tokens are revoked first.
 	RevokeTokensBySubjectKeepNewest(ctx context.Context, orgID, subjectHash, keepJTI string, keep int) (int, error)
+	// PersistAndRetainMachineSession inserts entry and applies the live-token
+	// cap for subjectHash in one transaction, serialized per org+subject.
+	// extraSubjectHashes are fully revoked in the same transaction (legacy
+	// encodings). On any error the insert is rolled back and preexisting live
+	// tokens are left unchanged. A successful call never leaves entry.JTI revoked.
+	PersistAndRetainMachineSession(ctx context.Context, orgID, subjectHash string, entry *auth.TokenEntry, keep int, extraSubjectHashes []string) error
 }
 
 // SessionService manages time-based session tokens tied to member certificates.
@@ -194,7 +200,7 @@ func (s *SessionService) CreateSessionByCert(ctx context.Context, req *CreateSes
 	scopes := s.resolveScopes(req.Scopes, role)
 
 	// Issue session token
-	return s.issueSessionToken(ctx, memberID, orgID, role, certRecord.SerialNumber, scopes, "", "", "", time.Time{}, false)
+	return s.issueSessionToken(ctx, memberID, orgID, role, certRecord.SerialNumber, scopes, "", "", "", time.Time{}, nil)
 }
 
 // parseMemberCertProof checks that the caller holds the presented certificate's
@@ -774,7 +780,7 @@ func (s *SessionService) IssueBootstrapSession(ctx context.Context, memberID, or
 	}
 	// Reissue replaces the previous admin session so the per-subject cap is not exhausted.
 	_, _ = s.policyStore.RevokeTokensBySubject(ctx, orgID, auth.HashSubject(memberID))
-	resp, err := s.issueSessionToken(ctx, memberID, orgID, role, certSerial, s.resolveScopes(nil, role), authn.KindService, "", "", time.Time{}, false)
+	resp, err := s.issueSessionToken(ctx, memberID, orgID, role, certSerial, s.resolveScopes(nil, role), authn.KindService, "", "", time.Time{}, nil)
 	if err != nil {
 		return "", err
 	}
@@ -783,10 +789,10 @@ func (s *SessionService) IssueBootstrapSession(ctx context.Context, memberID, or
 
 // IssueMachineSession mints a workload session. It cannot carry admin or PKI scopes.
 func (s *SessionService) IssueMachineSession(ctx context.Context, memberID, orgID, certSerial, appID, envID string, scopes []string) (*CreateSessionResponse, error) {
-	return s.issueMachineSession(ctx, memberID, orgID, certSerial, appID, envID, scopes, time.Time{}, false)
+	return s.issueMachineSession(ctx, memberID, orgID, certSerial, appID, envID, scopes, time.Time{}, nil)
 }
 
-func (s *SessionService) issueMachineSession(ctx context.Context, memberID, orgID, certSerial, appID, envID string, scopes []string, capExpiry time.Time, replaceSubject bool) (*CreateSessionResponse, error) {
+func (s *SessionService) issueMachineSession(ctx context.Context, memberID, orgID, certSerial, appID, envID string, scopes []string, capExpiry time.Time, retention *machineSessionRetention) (*CreateSessionResponse, error) {
 	if memberID == "" || orgID == "" || certSerial == "" || appID == "" {
 		return nil, invalidArgument("machine session fields are required")
 	}
@@ -800,10 +806,24 @@ func (s *SessionService) issueMachineSession(ctx context.Context, memberID, orgI
 	if len(granted) == 0 {
 		granted = []string{"vault:read"}
 	}
-	return s.issueSessionToken(ctx, memberID, orgID, "machine", certSerial, granted, authn.KindMachine, appID, envID, capExpiry, replaceSubject)
+	return s.issueSessionToken(ctx, memberID, orgID, "machine", certSerial, granted, authn.KindMachine, appID, envID, capExpiry, retention)
 }
 
+// machineSessionSubject encodes org, app, and env as a length-prefixed tuple so
+// (appID="app", envID="prod") and (appID="app:prod", envID="") stay distinct.
+// Empty envID (EnvSync #373, app_id "flagsmith-server-key") is length 0.
 func machineSessionSubject(orgID, appID, envID string) string {
+	return "workload:" + encodeSubjectPart(orgID) + ":" + encodeSubjectPart(appID) + ":" + encodeSubjectPart(envID)
+}
+
+func encodeSubjectPart(s string) string {
+	return strconv.Itoa(len(s)) + ":" + s
+}
+
+// legacyMachineSessionSubject is the colon-joined encoding used before
+// length-prefixing. Tokens stored under these subjects must still be retired
+// on reissue because changing the encoding changes subject hashes.
+func legacyMachineSessionSubject(orgID, appID, envID string) string {
 	subject := "workload:" + orgID + ":" + appID
 	if envID != "" {
 		subject += ":" + envID
@@ -811,10 +831,47 @@ func machineSessionSubject(orgID, appID, envID string) string {
 	return subject
 }
 
+// legacyMachineSessionSubjectHashes are pre-upgrade subject hashes to revoke
+// when issuing a length-prefixed workload subject.
+//
+// token_registry does not store env, so a legacy app-only token cannot be
+// tied to one environment. Env-bound reissue therefore revokes every live
+// app-only token for this app in this org. Other apps are not revoked.
+// The previous delimiter encoding of this same (app, env) tuple is also
+// revoked so tokens issued before the encoding change are retired.
+func legacyMachineSessionSubjectHashes(orgID, appID, envID string) []string {
+	current := auth.HashSubject(machineSessionSubject(orgID, appID, envID))
+	seen := map[string]struct{}{current: {}}
+	var hashes []string
+	add := func(subject string) {
+		h := auth.HashSubject(subject)
+		if _, ok := seen[h]; ok {
+			return
+		}
+		seen[h] = struct{}{}
+		hashes = append(hashes, h)
+	}
+	add(legacyMachineSessionSubject(orgID, appID, envID))
+	if envID != "" {
+		add(legacyMachineSessionSubject(orgID, appID, ""))
+	}
+	return hashes
+}
+
 // maxConcurrentMachineSessions is the live token cap per workload subject.
 // EnvSync API and MCP are separate processes that cache tokens for the same
 // subject; a cap of 1 makes each issuance revoke the other process's token.
+//
+// Workload subjects are intentionally exempt from a stricter org
+// MaxSessionTokens numeric cap. Retention uses this constant, not
+// min(MaxSessionTokens, maxConcurrentMachineSessions). MaxSessionTokens < 1
+// still disables issuance.
 const maxConcurrentMachineSessions = 2
+
+type machineSessionRetention struct {
+	keep               int
+	extraSubjectHashes []string
+}
 
 func requireMachineSessionReadScopes(scopes []string) error {
 	for _, scope := range scopes {
@@ -843,18 +900,6 @@ func (s *SessionService) requireActiveBackingCert(ctx context.Context, serial st
 	return cert, nil
 }
 
-func sessionTokenJTI(token string) (string, error) {
-	claims := jwt.MapClaims{}
-	if _, _, err := jwt.NewParser().ParseUnverified(token, claims); err != nil {
-		return "", err
-	}
-	jti, _ := claims["jti"].(string)
-	if jti == "" {
-		return "", fmt.Errorf("session token is missing jti")
-	}
-	return jti, nil
-}
-
 // IssueMachineSessionForCaller mints a workload session for the authenticated
 // service principal. Member and user sessions cannot issue one. Identity and
 // certificate serial come from the caller, not from the request.
@@ -880,22 +925,15 @@ func (s *SessionService) IssueMachineSessionForCaller(ctx context.Context, appID
 		return nil, err
 	}
 	memberID := machineSessionSubject(principal.TenantID, appID, envID)
-	resp, err := s.issueMachineSession(ctx, memberID, principal.TenantID, principal.CertSerial, appID, envID, scopes, cert.ExpiresAt, true)
-	if err != nil {
-		return nil, err
+	retention := &machineSessionRetention{
+		keep:               maxConcurrentMachineSessions,
+		extraSubjectHashes: legacyMachineSessionSubjectHashes(principal.TenantID, appID, envID),
 	}
-	jti, err := sessionTokenJTI(resp.SessionToken)
-	if err != nil {
-		return nil, internalError("failed to read issued machine session", err)
-	}
-	if _, err := s.policyStore.RevokeTokensBySubjectKeepNewest(ctx, principal.TenantID, auth.HashSubject(memberID), jti, maxConcurrentMachineSessions); err != nil {
-		return nil, internalError("failed to revoke previous machine sessions", err)
-	}
-	return resp, nil
+	return s.issueMachineSession(ctx, memberID, principal.TenantID, principal.CertSerial, appID, envID, scopes, cert.ExpiresAt, retention)
 }
 
 // issueSessionToken creates and stores a JWT session token.
-func (s *SessionService) issueSessionToken(ctx context.Context, memberID, orgID, role, certSerial string, scopes []string, kind, appID, envID string, capExpiry time.Time, replaceSubject bool) (*CreateSessionResponse, error) {
+func (s *SessionService) issueSessionToken(ctx context.Context, memberID, orgID, role, certSerial string, scopes []string, kind, appID, envID string, capExpiry time.Time, retention *machineSessionRetention) (*CreateSessionResponse, error) {
 	// Check session count limit
 	policy, err := s.policyStore.GetOrgSecurityPolicy(ctx, orgID)
 	if err != nil {
@@ -903,23 +941,28 @@ func (s *SessionService) issueSessionToken(ctx context.Context, memberID, orgID,
 	}
 
 	subjectHash := auth.HashSubject(memberID)
-	existingTokens, err := s.policyStore.GetTokensBySubject(ctx, orgID, subjectHash)
-	if err != nil {
-		return nil, internalError("failed to check existing sessions", err)
-	}
-
-	activeCount := 0
-	for _, t := range existingTokens {
-		if !t.Revoked && t.ExpiresAt.After(time.Now()) {
-			activeCount++
-		}
-	}
-	if replaceSubject {
+	if retention != nil {
+		// Machine workload subjects are exempt from the numeric org
+		// MaxSessionTokens cap so EnvSync API and MCP can each hold a live
+		// token (maxConcurrentMachineSessions). MaxSessionTokens < 1 still
+		// disables issuance.
 		if policy.MaxSessionTokens < 1 {
 			return nil, NewDomainError(ErrorResourceExhausted, "maximum active sessions reached", nil)
 		}
-	} else if activeCount >= policy.MaxSessionTokens {
-		return nil, NewDomainError(ErrorResourceExhausted, "maximum active sessions reached", nil)
+	} else {
+		existingTokens, err := s.policyStore.GetTokensBySubject(ctx, orgID, subjectHash)
+		if err != nil {
+			return nil, internalError("failed to check existing sessions", err)
+		}
+		activeCount := 0
+		for _, t := range existingTokens {
+			if !t.Revoked && t.ExpiresAt.After(time.Now()) {
+				activeCount++
+			}
+		}
+		if activeCount >= policy.MaxSessionTokens {
+			return nil, NewDomainError(ErrorResourceExhausted, "maximum active sessions reached", nil)
+		}
 	}
 
 	// Determine TTL
@@ -973,10 +1016,15 @@ func (s *SessionService) issueSessionToken(ctx context.Context, memberID, orgID,
 		CertSerial:  certSerial,
 		Scopes:      scopes,
 	}
-	if err := s.registry.StoreToken(ctx, entry); err != nil {
+	if retention != nil {
+		if err := s.policyStore.PersistAndRetainMachineSession(ctx, orgID, subjectHash, entry, retention.keep, retention.extraSubjectHashes); err != nil {
+			return nil, internalError("failed to store session token", err)
+		}
+	} else if err := s.registry.StoreToken(ctx, entry); err != nil {
 		return nil, internalError("failed to store session token", err)
 	}
 
+	// Audit after persist so a rolled-back insert is not recorded as created.
 	_ = s.auditLogger.Log(ctx, orgID, "session_created", memberID,
 		fmt.Sprintf("Session created (jti: %s, cert: %s, expires: %s)", jti, certSerial, expiresAt.Format(time.RFC3339)), "")
 

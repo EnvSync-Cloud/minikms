@@ -758,11 +758,12 @@ func (m *MockPolicyStore) RevokeTokensBySubjectKeepNewest(_ context.Context, org
 	if keep < 1 {
 		keep = 1
 	}
-	if keep == 1 {
-		return m.RevokeTokensBySubjectExcept(context.Background(), orgID, subjectHash, keepJTI)
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.retainNewestLocked(orgID, subjectHash, keepJTI, keep)
+}
+
+func (m *MockPolicyStore) retainNewestLocked(orgID, subjectHash, keepJTI string, keep int) (int, error) {
 	now := time.Now()
 	var live []*auth.TokenEntry
 	for _, e := range m.tokens[mockScopedTokenKey(orgID, subjectHash)] {
@@ -777,16 +778,11 @@ func (m *MockPolicyStore) RevokeTokensBySubjectKeepNewest(_ context.Context, org
 		}
 		return live[i].IssuedAt.After(live[j].IssuedAt)
 	})
-	keepers := map[string]struct{}{keepJTI: {}}
-	for _, e := range live {
-		if e.JTI == keepJTI {
-			continue
-		}
-		if len(keepers) >= keep {
-			break
-		}
-		keepers[e.JTI] = struct{}{}
+	liveIDs := make([]string, len(live))
+	for i, e := range live {
+		liveIDs[i] = e.JTI
 	}
+	keepers := store.KeepNewestJTIs(liveIDs, keepJTI, keep)
 	count := 0
 	for _, e := range live {
 		if _, ok := keepers[e.JTI]; ok {
@@ -796,6 +792,47 @@ func (m *MockPolicyStore) RevokeTokensBySubjectKeepNewest(_ context.Context, org
 		count++
 	}
 	return count, nil
+}
+
+func (m *MockPolicyStore) PersistAndRetainMachineSession(_ context.Context, orgID, subjectHash string, entry *auth.TokenEntry, keep int, extraSubjectHashes []string) error {
+	if orgID == "" || subjectHash == "" || entry == nil || entry.JTI == "" {
+		return fmt.Errorf("machine session persist fields are required")
+	}
+	if keep < 1 {
+		keep = 1
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cp := *entry
+	key := mockScopedTokenKey(orgID, subjectHash)
+	m.tokens[key] = append(m.tokens[key], &cp)
+	if _, err := m.retainNewestLocked(orgID, subjectHash, entry.JTI, keep); err != nil {
+		entries := m.tokens[key]
+		out := entries[:0]
+		for _, e := range entries {
+			if e.JTI != entry.JTI {
+				out = append(out, e)
+			}
+		}
+		if len(out) == 0 {
+			delete(m.tokens, key)
+		} else {
+			m.tokens[key] = out
+		}
+		return err
+	}
+	now := time.Now()
+	for _, h := range extraSubjectHashes {
+		if h == "" || h == subjectHash {
+			continue
+		}
+		for _, e := range m.tokens[mockScopedTokenKey(orgID, h)] {
+			if !e.Revoked && e.JTI != entry.JTI && e.ExpiresAt.After(now) {
+				e.Revoked = true
+			}
+		}
+	}
+	return nil
 }
 
 // TestRootKeyHex is a fixed 256-bit key for deterministic testing.

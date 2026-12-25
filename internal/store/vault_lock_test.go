@@ -8,6 +8,18 @@ import (
 	"testing"
 )
 
+func TestMachineSessionAdvisoryLockSQL(t *testing.T) {
+	if !strings.Contains(machineSessionAdvisoryLockSQL, "pg_advisory_xact_lock") {
+		t.Fatalf("lock SQL = %q", machineSessionAdvisoryLockSQL)
+	}
+	if !strings.Contains(machineSessionAdvisoryLockSQL, "minikms:machine-session:") {
+		t.Fatalf("lock SQL missing machine-session key: %q", machineSessionAdvisoryLockSQL)
+	}
+	if !strings.Contains(revokeTokensBySubjectKeepNewestSQL, "FROM live WHERE jti = $3") {
+		t.Fatal("keepNewest SQL must keep keepJTI only when it is live")
+	}
+}
+
 func TestVaultAdvisoryLockSQL(t *testing.T) {
 	if !strings.Contains(vaultAdvisoryLockSQL, "pg_advisory_xact_lock") {
 		t.Fatalf("lock SQL = %q", vaultAdvisoryLockSQL)
