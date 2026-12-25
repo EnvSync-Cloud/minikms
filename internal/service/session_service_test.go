@@ -1055,7 +1055,17 @@ func TestIssueMachineSessionForCaller_BackingCertificate(t *testing.T) {
 		} else {
 			assertErrorKind(t, err, ErrorUnauthenticated)
 		}
-		if !machineSessionValid(t, svc, first.SessionToken) {
+		// Inspect Revoked directly: ValidateSession also rejects when the
+		// shortened backing certificate has already expired.
+		jti := jwtID(t, first.SessionToken)
+		registry.mu.RLock()
+		entry, ok := registry.tokens[jti]
+		revoked := ok && entry.Revoked
+		registry.mu.RUnlock()
+		if !ok {
+			t.Fatal("failed current-second mint removed the existing live token")
+		}
+		if revoked {
 			t.Fatal("failed current-second mint revoked the existing live token")
 		}
 	})
@@ -1081,6 +1091,42 @@ func TestIssueMachineSessionForCaller_BackingCertificate(t *testing.T) {
 		}
 		if got := jwtExpUnix(t, resp.SessionToken); got != want.Unix() {
 			t.Fatalf("jwt exp = %d, want %d", got, want.Unix())
+		}
+	})
+	t.Run("stores_whole_second_ttl_expiry", func(t *testing.T) {
+		svc, registry, certStore, policyStore := setupTestSessionService(t)
+		storeActiveMemberCert(t, certStore, "org-1", "abc123")
+		certStore.certs["abc123"].ExpiresAt = time.Now().Add(24 * time.Hour)
+		policyStore.mu.Lock()
+		policyStore.policies["org-1"] = &store.OrgSecurityPolicy{
+			OrgID:              "org-1",
+			SessionDurationSec: 3600,
+			MaxSessionTokens:   10,
+		}
+		policyStore.mu.Unlock()
+		resp, err := svc.IssueMachineSessionForCaller(machineServicePrincipal("org-1", "abc123"), "app-1", "", []string{"vault:read"})
+		if err != nil {
+			t.Fatalf("IssueMachineSessionForCaller: %v", err)
+		}
+		if !resp.ExpiresAt.Equal(resp.ExpiresAt.Truncate(time.Second)) {
+			t.Fatalf("ExpiresAt = %s, want whole second", resp.ExpiresAt)
+		}
+		if got := jwtExpUnix(t, resp.SessionToken); got != resp.ExpiresAt.Unix() {
+			t.Fatalf("jwt exp = %d, want %d", got, resp.ExpiresAt.Unix())
+		}
+		jti := jwtID(t, resp.SessionToken)
+		registry.mu.RLock()
+		entry := registry.tokens[jti]
+		registry.mu.RUnlock()
+		if entry == nil {
+			t.Fatal("token was not stored")
+		}
+		if !entry.ExpiresAt.Equal(resp.ExpiresAt) {
+			t.Fatalf("stored ExpiresAt = %s, want %s", entry.ExpiresAt, resp.ExpiresAt)
+		}
+		ttlExpiry := time.Now().Add(3600 * time.Second)
+		if resp.ExpiresAt.After(ttlExpiry) {
+			t.Fatalf("ExpiresAt %s is after TTL-derived %s; cert cap should not apply", resp.ExpiresAt, ttlExpiry)
 		}
 	})
 }
@@ -2210,11 +2256,12 @@ func TestValidateSession_Expired(t *testing.T) {
 	policyStore := newMockPolicyStore()
 	auditLogger := audit.NewAuditLogger(&mockAuditStore{})
 
-	// Very short TTL: 1 millisecond
-	svc := NewSessionService(signingKey, "test-issuer", 1*time.Millisecond, registry, certStore, policyStore, auditLogger, store.NewMemoryChallengeStore())
+	// Short TTL: 1 second. Sub-second TTLs truncate to the current second
+	// and are rejected before persist (JWT exp is whole-second).
+	svc := NewSessionService(signingKey, "test-issuer", 1*time.Second, registry, certStore, policyStore, auditLogger, store.NewMemoryChallengeStore())
 	ctx := context.Background()
 
-	// Set policy with SessionDurationSec=0 so it falls back to the 1ms defaultTTL
+	// Set policy with SessionDurationSec=0 so it falls back to the 1s defaultTTL
 	policyStore.mu.Lock()
 	policyStore.policies["org-001"] = &store.OrgSecurityPolicy{
 		OrgID:              "org-001",
@@ -2236,8 +2283,8 @@ func TestValidateSession_Expired(t *testing.T) {
 
 	sessionResp := mintTestSession(t, svc, memberKey, string(certPEM), serialHex, nil)
 
-	// Wait for expiration
-	time.Sleep(50 * time.Millisecond)
+	// Wait past the truncated whole-second exp.
+	time.Sleep(2 * time.Second)
 
 	resp, err := svc.ValidateSession(ctx, &ValidateSessionRequest{SessionToken: sessionResp.SessionToken})
 	if err != nil {

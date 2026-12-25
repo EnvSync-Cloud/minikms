@@ -1004,12 +1004,14 @@ func (s *SessionService) issueSessionToken(ctx context.Context, memberID, orgID,
 	now := time.Now()
 	expiresAt := now.Add(ttl)
 	if !capExpiry.IsZero() && capExpiry.Before(expiresAt) {
-		// jwt.NewNumericDate signs exp in whole seconds. Truncate the cap
-		// before the guard and persist that same instant so a cert that
-		// expires later in the current second cannot mint an already-expired
-		// JWT (which would still run retention against older live tokens).
-		expiresAt = capExpiry.Truncate(time.Second)
+		expiresAt = capExpiry
 	}
+	// jwt.NewNumericDate signs exp in whole seconds. Truncate TTL-derived
+	// and cert-capped expiries before the guard and persist that same
+	// instant so a value later in the current second cannot mint an
+	// already-expired JWT (which would still run retention against older
+	// live tokens).
+	expiresAt = expiresAt.Truncate(time.Second)
 	if !expiresAt.After(now) {
 		return nil, NewDomainError(ErrorUnauthenticated, "certificate authentication failed",
 			fmt.Errorf("session would expire at or before issue time"))
