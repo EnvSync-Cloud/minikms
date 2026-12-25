@@ -24,6 +24,7 @@ import (
 
 	"github.com/envsync-cloud/minikms/internal/audit"
 	"github.com/envsync-cloud/minikms/internal/auth"
+	"github.com/envsync-cloud/minikms/internal/authn"
 	"github.com/envsync-cloud/minikms/internal/keys"
 	"github.com/envsync-cloud/minikms/internal/pki"
 	"github.com/envsync-cloud/minikms/internal/pkistore"
@@ -562,6 +563,129 @@ func TestIssueBootstrapSession_AdminRole(t *testing.T) {
 		if !HasScope(resp, scope) {
 			t.Fatalf("missing scope %s in %v", scope, resp.Scopes)
 		}
+	}
+}
+
+func storeActiveMemberCert(t *testing.T, certStore *mockCertStore, orgID, serial string) {
+	t.Helper()
+	if err := certStore.StoreCertificate(context.Background(), &pkistore.CertRecord{
+		SerialNumber: serial,
+		CertType:     "member",
+		OrgID:        orgID,
+		Status:       "active",
+		ExpiresAt:    time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestIssueMachineSession_KindAndAppBinding(t *testing.T) {
+	svc, _, certStore, _ := setupTestSessionService(t)
+	storeActiveMemberCert(t, certStore, "org-1", "abc123")
+	resp, err := svc.IssueMachineSession(context.Background(), "workload:org-1:flagsmith-server-key", "org-1", "abc123", "flagsmith-server-key", "", []string{"vault:read", "pki:issue", "vault:write"})
+	if err != nil {
+		t.Fatalf("IssueMachineSession: %v", err)
+	}
+	validated, err := svc.ValidateSession(context.Background(), &ValidateSessionRequest{SessionToken: resp.SessionToken})
+	if err != nil {
+		t.Fatalf("ValidateSession: %v", err)
+	}
+	if !validated.Valid || validated.Role != "machine" || validated.OrgID != "org-1" {
+		t.Fatalf("session = %+v", validated)
+	}
+	if HasScope(validated, "pki:issue") {
+		t.Fatalf("machine session kept an admin scope: %v", validated.Scopes)
+	}
+	if !HasScope(validated, "vault:read") || !HasScope(validated, "vault:write") {
+		t.Fatalf("scopes = %v", validated.Scopes)
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.Split(resp.SessionToken, ".")[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(payload)
+	if !strings.Contains(body, `"kind":"machine"`) || !strings.Contains(body, `"app":"flagsmith-server-key"`) {
+		t.Fatalf("machine session claims = %s", payload)
+	}
+}
+
+func TestIssueMachineSessionForCaller_ServicePrincipal(t *testing.T) {
+	svc, _, certStore, _ := setupTestSessionService(t)
+	storeActiveMemberCert(t, certStore, "org-1", "abc123")
+	ctx := authn.WithPrincipal(context.Background(), authn.Principal{
+		TenantID:   "org-1",
+		ActorID:    "bootstrap-admin-org-1",
+		Role:       "admin",
+		Kind:       authn.KindService,
+		CertSerial: "abc123",
+		Scopes:     []string{"vault:read", "vault:write", "vault:delete", "pki:issue"},
+	})
+	resp, err := svc.IssueMachineSessionForCaller(ctx, "flagsmith-server-key", "", []string{"vault:read", "pki:issue"})
+	if err != nil {
+		t.Fatalf("IssueMachineSessionForCaller: %v", err)
+	}
+	validated, err := svc.ValidateSession(context.Background(), &ValidateSessionRequest{SessionToken: resp.SessionToken})
+	if err != nil {
+		t.Fatalf("ValidateSession: %v", err)
+	}
+	if !validated.Valid || validated.MemberID != "workload:org-1:flagsmith-server-key" || validated.CertSerial != "abc123" {
+		t.Fatalf("session = %+v", validated)
+	}
+	if HasScope(validated, "pki:issue") || !HasScope(validated, "vault:read") {
+		t.Fatalf("scopes = %v", validated.Scopes)
+	}
+}
+
+func TestIssueMachineSessionForCaller_RejectsMemberAndMachine(t *testing.T) {
+	svc, _, certStore, _ := setupTestSessionService(t)
+	storeActiveMemberCert(t, certStore, "org-1", "abc123")
+	member := authn.WithPrincipal(context.Background(), authn.Principal{
+		TenantID:   "org-1",
+		ActorID:    "member-1",
+		Role:       "admin",
+		CertSerial: "abc123",
+	})
+	if _, err := svc.IssueMachineSessionForCaller(member, "app-1", "", nil); err == nil {
+		t.Fatal("member issued a machine session")
+	} else {
+		assertErrorKind(t, err, ErrorPermissionDenied)
+	}
+	machine := authn.WithPrincipal(context.Background(), authn.Principal{
+		TenantID:   "org-1",
+		ActorID:    "workload",
+		Kind:       authn.KindMachine,
+		AppID:      "app-1",
+		CertSerial: "abc123",
+	})
+	if _, err := svc.IssueMachineSessionForCaller(machine, "app-1", "", nil); err == nil {
+		t.Fatal("machine issued a machine session")
+	} else {
+		assertErrorKind(t, err, ErrorPermissionDenied)
+	}
+}
+
+func TestIssueMachineSessionForCaller_RequiresAppAndCert(t *testing.T) {
+	svc, _, _, _ := setupTestSessionService(t)
+	ctx := authn.WithPrincipal(context.Background(), authn.Principal{
+		TenantID: "org-1",
+		ActorID:  "bootstrap-admin-org-1",
+		Kind:     authn.KindService,
+	})
+	if _, err := svc.IssueMachineSessionForCaller(ctx, "app-1", "", nil); err == nil {
+		t.Fatal("service session without cert serial issued a machine session")
+	} else {
+		assertErrorKind(t, err, ErrorUnauthenticated)
+	}
+	ctx = authn.WithPrincipal(context.Background(), authn.Principal{
+		TenantID:   "org-1",
+		ActorID:    "bootstrap-admin-org-1",
+		Kind:       authn.KindService,
+		CertSerial: "abc123",
+	})
+	if _, err := svc.IssueMachineSessionForCaller(ctx, "", "", nil); err == nil {
+		t.Fatal("empty app_id was accepted")
+	} else {
+		assertErrorKind(t, err, ErrorInvalidArgument)
 	}
 }
 

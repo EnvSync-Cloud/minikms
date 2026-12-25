@@ -76,12 +76,13 @@ type chain struct {
 // bearerClaims accepts auth.Claims (org_id) and session tokens (org).
 type bearerClaims struct {
 	jwt.RegisteredClaims
-	OrgID string `json:"org_id,omitempty"`
-	Org   string `json:"org,omitempty"`
-	Role  string `json:"role,omitempty"`
-	Kind  string `json:"kind,omitempty"`
-	App   string `json:"app,omitempty"`
-	Env   string `json:"env,omitempty"`
+	OrgID      string `json:"org_id,omitempty"`
+	Org        string `json:"org,omitempty"`
+	Role       string `json:"role,omitempty"`
+	Kind       string `json:"kind,omitempty"`
+	App        string `json:"app,omitempty"`
+	Env        string `json:"env,omitempty"`
+	CertSerial string `json:"cert_serial,omitempty"`
 }
 
 func (c bearerClaims) tenantID() string {
@@ -201,13 +202,14 @@ func (c *chain) authenticate(ctx context.Context, fullMethod string) (context.Co
 		return nil, status.Error(codes.Unauthenticated, "unauthenticated")
 	}
 	return authn.WithPrincipal(ctx, authn.Principal{
-		TenantID: tenantID,
-		ActorID:  actorID,
-		Role:     claims.Role,
-		Scopes:   entry.Scopes,
-		Kind:     claims.Kind,
-		AppID:    claims.App,
-		EnvID:    claims.Env,
+		TenantID:   tenantID,
+		ActorID:    actorID,
+		Role:       claims.Role,
+		Scopes:     entry.Scopes,
+		Kind:       claims.Kind,
+		AppID:      claims.App,
+		EnvID:      claims.Env,
+		CertSerial: claims.CertSerial,
 	}), nil
 }
 

@@ -116,3 +116,15 @@ func (a *SessionAdapter) ListSessions(ctx context.Context, req *pb.ListSessionsR
 
 	return &pb.ListSessionsResponse{Sessions: sessions}, nil
 }
+
+func (a *SessionAdapter) IssueMachineSession(ctx context.Context, req *pb.IssueMachineSessionRequest) (*pb.CreateSessionResponse, error) {
+	resp, err := a.sessionSvc.IssueMachineSessionForCaller(ctx, req.GetAppId(), req.GetEnvId(), req.GetScopes())
+	if err != nil {
+		return nil, toStatusError(err)
+	}
+	return &pb.CreateSessionResponse{
+		SessionToken: resp.SessionToken,
+		ExpiresAt:    timestamppb.New(resp.ExpiresAt),
+		Scopes:       resp.Scopes,
+	}, nil
+}

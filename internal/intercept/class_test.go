@@ -84,3 +84,84 @@ func TestFixtureServiceReadDeniedInEnforce(t *testing.T) {
 		t.Fatalf("reencrypt code = %s", status.Code(err))
 	}
 }
+
+func TestFixtureMachineDecryptAllowedInEnforce(t *testing.T) {
+	raw := signToken(t, jwt.MapClaims{
+		"jti":         "jti-machine-decrypt",
+		"sub":         "workload:org-1:flagsmith-server-key",
+		"org":         "org-1",
+		"kind":        authn.KindMachine,
+		"app":         "flagsmith-server-key",
+		"cert_serial": "abc123",
+		"exp":         time.Now().Add(time.Hour).Unix(),
+	})
+	link := &chain{
+		validator: &fakeValidator{scopes: []string{"vault:read"}},
+		limiter:   &fakeLimiter{allow: true},
+		proofs:    &dpop.Checker{Mode: dpop.ModeEnforce},
+	}
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+raw))
+	var got authn.Principal
+	_, err := link.authUnary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: pb.KMSService_Decrypt_FullMethodName}, func(ctx context.Context, _ any) (any, error) {
+		got, _ = authn.FromContext(ctx)
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatalf("machine decrypt in enforce: %v", err)
+	}
+	if got.Kind != authn.KindMachine || got.AppID != "flagsmith-server-key" || got.CertSerial != "abc123" {
+		t.Fatalf("principal = %+v", got)
+	}
+}
+
+func TestFixtureMemberReadDeniedInEnforce(t *testing.T) {
+	raw := signToken(t, jwt.MapClaims{
+		"jti":  "jti-member",
+		"sub":  "member-1",
+		"org":  "org-1",
+		"role": "admin",
+		"exp":  time.Now().Add(time.Hour).Unix(),
+	})
+	link := &chain{
+		validator: &fakeValidator{scopes: []string{"vault:read"}},
+		limiter:   &fakeLimiter{allow: true},
+		proofs:    &dpop.Checker{Mode: dpop.ModeEnforce},
+	}
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+raw))
+	_, err := link.authUnary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: pb.KMSService_Decrypt_FullMethodName}, func(context.Context, any) (any, error) {
+		t.Fatal("member principal read user data in enforce without DPoP")
+		return nil, nil
+	})
+	if status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("code = %s", status.Code(err))
+	}
+}
+
+func TestFixtureServiceCanIssueMachineSessionInEnforce(t *testing.T) {
+	raw := signToken(t, jwt.MapClaims{
+		"jti":         "jti-service-issue",
+		"sub":         "bootstrap-admin-org-1",
+		"org":         "org-1",
+		"role":        "admin",
+		"kind":        authn.KindService,
+		"cert_serial": "abc123",
+		"exp":         time.Now().Add(time.Hour).Unix(),
+	})
+	link := &chain{
+		validator: &fakeValidator{scopes: []string{"vault:read", "vault:write"}},
+		limiter:   &fakeLimiter{allow: true},
+		proofs:    &dpop.Checker{Mode: dpop.ModeEnforce},
+	}
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+raw))
+	var got authn.Principal
+	_, err := link.authUnary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: pb.SessionService_IssueMachineSession_FullMethodName}, func(ctx context.Context, _ any) (any, error) {
+		got, _ = authn.FromContext(ctx)
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatalf("service IssueMachineSession in enforce: %v", err)
+	}
+	if got.Kind != authn.KindService || got.CertSerial != "abc123" {
+		t.Fatalf("principal = %+v", got)
+	}
+}

@@ -791,6 +791,66 @@ func (x *SessionInfo) GetRevoked() bool {
 	return false
 }
 
+type IssueMachineSessionRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	AppId         string                 `protobuf:"bytes,1,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	EnvId         string                 `protobuf:"bytes,2,opt,name=env_id,json=envId,proto3" json:"env_id,omitempty"`
+	Scopes        []string               `protobuf:"bytes,3,rep,name=scopes,proto3" json:"scopes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *IssueMachineSessionRequest) Reset() {
+	*x = IssueMachineSessionRequest{}
+	mi := &file_api_proto_minikms_v1_session_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *IssueMachineSessionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*IssueMachineSessionRequest) ProtoMessage() {}
+
+func (x *IssueMachineSessionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_minikms_v1_session_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use IssueMachineSessionRequest.ProtoReflect.Descriptor instead.
+func (*IssueMachineSessionRequest) Descriptor() ([]byte, []int) {
+	return file_api_proto_minikms_v1_session_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *IssueMachineSessionRequest) GetAppId() string {
+	if x != nil {
+		return x.AppId
+	}
+	return ""
+}
+
+func (x *IssueMachineSessionRequest) GetEnvId() string {
+	if x != nil {
+		return x.EnvId
+	}
+	return ""
+}
+
+func (x *IssueMachineSessionRequest) GetScopes() []string {
+	if x != nil {
+		return x.Scopes
+	}
+	return nil
+}
+
 var File_api_proto_minikms_v1_session_proto protoreflect.FileDescriptor
 
 const file_api_proto_minikms_v1_session_proto_rawDesc = "" +
@@ -850,14 +910,19 @@ const file_api_proto_minikms_v1_session_proto_rawDesc = "" +
 	"\tissued_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\bissuedAt\x129\n" +
 	"\n" +
 	"expires_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12\x18\n" +
-	"\arevoked\x18\x06 \x01(\bR\arevoked2\xc4\x04\n" +
+	"\arevoked\x18\x06 \x01(\bR\arevoked\"b\n" +
+	"\x1aIssueMachineSessionRequest\x12\x15\n" +
+	"\x06app_id\x18\x01 \x01(\tR\x05appId\x12\x15\n" +
+	"\x06env_id\x18\x02 \x01(\tR\x05envId\x12\x16\n" +
+	"\x06scopes\x18\x03 \x03(\tR\x06scopes2\xa6\x05\n" +
 	"\x0eSessionService\x12l\n" +
 	"\x15IssueSessionChallenge\x12(.minikms.v1.IssueSessionChallengeRequest\x1a).minikms.v1.IssueSessionChallengeResponse\x12T\n" +
 	"\rCreateSession\x12 .minikms.v1.CreateSessionRequest\x1a!.minikms.v1.CreateSessionResponse\x12Z\n" +
 	"\x0fValidateSession\x12\".minikms.v1.ValidateSessionRequest\x1a#.minikms.v1.ValidateSessionResponse\x12T\n" +
 	"\rRevokeSession\x12 .minikms.v1.RevokeSessionRequest\x1a!.minikms.v1.RevokeSessionResponse\x12i\n" +
 	"\x14RevokeMemberSessions\x12'.minikms.v1.RevokeMemberSessionsRequest\x1a(.minikms.v1.RevokeMemberSessionsResponse\x12Q\n" +
-	"\fListSessions\x12\x1f.minikms.v1.ListSessionsRequest\x1a .minikms.v1.ListSessionsResponseBAZ?github.com/envsync-cloud/minikms/api/proto/minikms/v1;minikmsv1b\x06proto3"
+	"\fListSessions\x12\x1f.minikms.v1.ListSessionsRequest\x1a .minikms.v1.ListSessionsResponse\x12`\n" +
+	"\x13IssueMachineSession\x12&.minikms.v1.IssueMachineSessionRequest\x1a!.minikms.v1.CreateSessionResponseBAZ?github.com/envsync-cloud/minikms/api/proto/minikms/v1;minikmsv1b\x06proto3"
 
 var (
 	file_api_proto_minikms_v1_session_proto_rawDescOnce sync.Once
@@ -871,7 +936,7 @@ func file_api_proto_minikms_v1_session_proto_rawDescGZIP() []byte {
 	return file_api_proto_minikms_v1_session_proto_rawDescData
 }
 
-var file_api_proto_minikms_v1_session_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
+var file_api_proto_minikms_v1_session_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_api_proto_minikms_v1_session_proto_goTypes = []any{
 	(*IssueSessionChallengeRequest)(nil),  // 0: minikms.v1.IssueSessionChallengeRequest
 	(*IssueSessionChallengeResponse)(nil), // 1: minikms.v1.IssueSessionChallengeResponse
@@ -887,30 +952,33 @@ var file_api_proto_minikms_v1_session_proto_goTypes = []any{
 	(*ListSessionsRequest)(nil),           // 11: minikms.v1.ListSessionsRequest
 	(*ListSessionsResponse)(nil),          // 12: minikms.v1.ListSessionsResponse
 	(*SessionInfo)(nil),                   // 13: minikms.v1.SessionInfo
-	(*timestamppb.Timestamp)(nil),         // 14: google.protobuf.Timestamp
+	(*IssueMachineSessionRequest)(nil),    // 14: minikms.v1.IssueMachineSessionRequest
+	(*timestamppb.Timestamp)(nil),         // 15: google.protobuf.Timestamp
 }
 var file_api_proto_minikms_v1_session_proto_depIdxs = []int32{
-	14, // 0: minikms.v1.IssueSessionChallengeResponse.expires_at:type_name -> google.protobuf.Timestamp
+	15, // 0: minikms.v1.IssueSessionChallengeResponse.expires_at:type_name -> google.protobuf.Timestamp
 	3,  // 1: minikms.v1.CreateSessionRequest.cert_auth:type_name -> minikms.v1.CertAuth
-	14, // 2: minikms.v1.CreateSessionResponse.expires_at:type_name -> google.protobuf.Timestamp
-	14, // 3: minikms.v1.ValidateSessionResponse.expires_at:type_name -> google.protobuf.Timestamp
+	15, // 2: minikms.v1.CreateSessionResponse.expires_at:type_name -> google.protobuf.Timestamp
+	15, // 3: minikms.v1.ValidateSessionResponse.expires_at:type_name -> google.protobuf.Timestamp
 	13, // 4: minikms.v1.ListSessionsResponse.sessions:type_name -> minikms.v1.SessionInfo
-	14, // 5: minikms.v1.SessionInfo.issued_at:type_name -> google.protobuf.Timestamp
-	14, // 6: minikms.v1.SessionInfo.expires_at:type_name -> google.protobuf.Timestamp
+	15, // 5: minikms.v1.SessionInfo.issued_at:type_name -> google.protobuf.Timestamp
+	15, // 6: minikms.v1.SessionInfo.expires_at:type_name -> google.protobuf.Timestamp
 	0,  // 7: minikms.v1.SessionService.IssueSessionChallenge:input_type -> minikms.v1.IssueSessionChallengeRequest
 	2,  // 8: minikms.v1.SessionService.CreateSession:input_type -> minikms.v1.CreateSessionRequest
 	5,  // 9: minikms.v1.SessionService.ValidateSession:input_type -> minikms.v1.ValidateSessionRequest
 	7,  // 10: minikms.v1.SessionService.RevokeSession:input_type -> minikms.v1.RevokeSessionRequest
 	9,  // 11: minikms.v1.SessionService.RevokeMemberSessions:input_type -> minikms.v1.RevokeMemberSessionsRequest
 	11, // 12: minikms.v1.SessionService.ListSessions:input_type -> minikms.v1.ListSessionsRequest
-	1,  // 13: minikms.v1.SessionService.IssueSessionChallenge:output_type -> minikms.v1.IssueSessionChallengeResponse
-	4,  // 14: minikms.v1.SessionService.CreateSession:output_type -> minikms.v1.CreateSessionResponse
-	6,  // 15: minikms.v1.SessionService.ValidateSession:output_type -> minikms.v1.ValidateSessionResponse
-	8,  // 16: minikms.v1.SessionService.RevokeSession:output_type -> minikms.v1.RevokeSessionResponse
-	10, // 17: minikms.v1.SessionService.RevokeMemberSessions:output_type -> minikms.v1.RevokeMemberSessionsResponse
-	12, // 18: minikms.v1.SessionService.ListSessions:output_type -> minikms.v1.ListSessionsResponse
-	13, // [13:19] is the sub-list for method output_type
-	7,  // [7:13] is the sub-list for method input_type
+	14, // 13: minikms.v1.SessionService.IssueMachineSession:input_type -> minikms.v1.IssueMachineSessionRequest
+	1,  // 14: minikms.v1.SessionService.IssueSessionChallenge:output_type -> minikms.v1.IssueSessionChallengeResponse
+	4,  // 15: minikms.v1.SessionService.CreateSession:output_type -> minikms.v1.CreateSessionResponse
+	6,  // 16: minikms.v1.SessionService.ValidateSession:output_type -> minikms.v1.ValidateSessionResponse
+	8,  // 17: minikms.v1.SessionService.RevokeSession:output_type -> minikms.v1.RevokeSessionResponse
+	10, // 18: minikms.v1.SessionService.RevokeMemberSessions:output_type -> minikms.v1.RevokeMemberSessionsResponse
+	12, // 19: minikms.v1.SessionService.ListSessions:output_type -> minikms.v1.ListSessionsResponse
+	4,  // 20: minikms.v1.SessionService.IssueMachineSession:output_type -> minikms.v1.CreateSessionResponse
+	14, // [14:21] is the sub-list for method output_type
+	7,  // [7:14] is the sub-list for method input_type
 	7,  // [7:7] is the sub-list for extension type_name
 	7,  // [7:7] is the sub-list for extension extendee
 	0,  // [0:7] is the sub-list for field type_name
@@ -927,7 +995,7 @@ func file_api_proto_minikms_v1_session_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_proto_minikms_v1_session_proto_rawDesc), len(file_api_proto_minikms_v1_session_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   14,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

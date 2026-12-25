@@ -25,6 +25,7 @@ const (
 	SessionService_RevokeSession_FullMethodName         = "/minikms.v1.SessionService/RevokeSession"
 	SessionService_RevokeMemberSessions_FullMethodName  = "/minikms.v1.SessionService/RevokeMemberSessions"
 	SessionService_ListSessions_FullMethodName          = "/minikms.v1.SessionService/ListSessions"
+	SessionService_IssueMachineSession_FullMethodName   = "/minikms.v1.SessionService/IssueMachineSession"
 )
 
 // SessionServiceClient is the client API for SessionService service.
@@ -48,6 +49,12 @@ type SessionServiceClient interface {
 	RevokeMemberSessions(ctx context.Context, in *RevokeMemberSessionsRequest, opts ...grpc.CallOption) (*RevokeMemberSessionsResponse, error)
 	// ListSessions returns active sessions for a member.
 	ListSessions(ctx context.Context, in *ListSessionsRequest, opts ...grpc.CallOption) (*ListSessionsResponse, error)
+	// IssueMachineSession mints a workload session for the authenticated
+	// service principal. The token is bound to app_id (and env_id when set)
+	// and does not require a user DPoP proof on user-data RPCs. Only a
+	// KindService caller may issue it. Identity is taken from the session,
+	// not from the request.
+	IssueMachineSession(ctx context.Context, in *IssueMachineSessionRequest, opts ...grpc.CallOption) (*CreateSessionResponse, error)
 }
 
 type sessionServiceClient struct {
@@ -118,6 +125,16 @@ func (c *sessionServiceClient) ListSessions(ctx context.Context, in *ListSession
 	return out, nil
 }
 
+func (c *sessionServiceClient) IssueMachineSession(ctx context.Context, in *IssueMachineSessionRequest, opts ...grpc.CallOption) (*CreateSessionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CreateSessionResponse)
+	err := c.cc.Invoke(ctx, SessionService_IssueMachineSession_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SessionServiceServer is the server API for SessionService service.
 // All implementations must embed UnimplementedSessionServiceServer
 // for forward compatibility.
@@ -139,6 +156,12 @@ type SessionServiceServer interface {
 	RevokeMemberSessions(context.Context, *RevokeMemberSessionsRequest) (*RevokeMemberSessionsResponse, error)
 	// ListSessions returns active sessions for a member.
 	ListSessions(context.Context, *ListSessionsRequest) (*ListSessionsResponse, error)
+	// IssueMachineSession mints a workload session for the authenticated
+	// service principal. The token is bound to app_id (and env_id when set)
+	// and does not require a user DPoP proof on user-data RPCs. Only a
+	// KindService caller may issue it. Identity is taken from the session,
+	// not from the request.
+	IssueMachineSession(context.Context, *IssueMachineSessionRequest) (*CreateSessionResponse, error)
 	mustEmbedUnimplementedSessionServiceServer()
 }
 
@@ -166,6 +189,9 @@ func (UnimplementedSessionServiceServer) RevokeMemberSessions(context.Context, *
 }
 func (UnimplementedSessionServiceServer) ListSessions(context.Context, *ListSessionsRequest) (*ListSessionsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListSessions not implemented")
+}
+func (UnimplementedSessionServiceServer) IssueMachineSession(context.Context, *IssueMachineSessionRequest) (*CreateSessionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method IssueMachineSession not implemented")
 }
 func (UnimplementedSessionServiceServer) mustEmbedUnimplementedSessionServiceServer() {}
 func (UnimplementedSessionServiceServer) testEmbeddedByValue()                        {}
@@ -296,6 +322,24 @@ func _SessionService_ListSessions_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _SessionService_IssueMachineSession_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(IssueMachineSessionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SessionServiceServer).IssueMachineSession(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SessionService_IssueMachineSession_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SessionServiceServer).IssueMachineSession(ctx, req.(*IssueMachineSessionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // SessionService_ServiceDesc is the grpc.ServiceDesc for SessionService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -326,6 +370,10 @@ var SessionService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListSessions",
 			Handler:    _SessionService_ListSessions_Handler,
+		},
+		{
+			MethodName: "IssueMachineSession",
+			Handler:    _SessionService_IssueMachineSession_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

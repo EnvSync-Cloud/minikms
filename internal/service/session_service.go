@@ -771,7 +771,6 @@ func (s *SessionService) IssueBootstrapSession(ctx context.Context, memberID, or
 	return resp.SessionToken, nil
 }
 
-// issueSessionToken creates and stores a JWT session token.
 // IssueMachineSession mints a workload session. It cannot carry admin or PKI scopes.
 func (s *SessionService) IssueMachineSession(ctx context.Context, memberID, orgID, certSerial, appID, envID string, scopes []string) (*CreateSessionResponse, error) {
 	if memberID == "" || orgID == "" || certSerial == "" || appID == "" {
@@ -790,6 +789,34 @@ func (s *SessionService) IssueMachineSession(ctx context.Context, memberID, orgI
 	return s.issueSessionToken(ctx, memberID, orgID, "machine", certSerial, granted, authn.KindMachine, appID, envID)
 }
 
+func machineSessionSubject(orgID, appID string) string {
+	return "workload:" + orgID + ":" + appID
+}
+
+// IssueMachineSessionForCaller mints a workload session for the authenticated
+// service principal. Member and user sessions cannot issue one. Identity and
+// certificate serial come from the caller, not from the request.
+func (s *SessionService) IssueMachineSessionForCaller(ctx context.Context, appID, envID string, scopes []string) (*CreateSessionResponse, error) {
+	principal, err := requirePrincipal(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if principal.Kind != authn.KindService {
+		return nil, NewDomainError(ErrorPermissionDenied, "permission denied", nil)
+	}
+	if principal.CertSerial == "" {
+		return nil, NewDomainError(ErrorUnauthenticated, "invalid session token", nil)
+	}
+	if appID == "" {
+		return nil, invalidArgument("app_id is required")
+	}
+	memberID := machineSessionSubject(principal.TenantID, appID)
+	// Reissue replaces the previous workload session so the per-subject cap is not exhausted.
+	_, _ = s.policyStore.RevokeTokensBySubject(ctx, principal.TenantID, auth.HashSubject(memberID))
+	return s.IssueMachineSession(ctx, memberID, principal.TenantID, principal.CertSerial, appID, envID, scopes)
+}
+
+// issueSessionToken creates and stores a JWT session token.
 func (s *SessionService) issueSessionToken(ctx context.Context, memberID, orgID, role, certSerial string, scopes []string, kind, appID, envID string) (*CreateSessionResponse, error) {
 	// Check session count limit
 	policy, err := s.policyStore.GetOrgSecurityPolicy(ctx, orgID)
