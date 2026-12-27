@@ -18,12 +18,15 @@ var ErrHybridWritesDisabled = errors.New("MINIKMS_HYBRID_KEM_MODE=on is required
 // ErrConfirmRequired is returned when a writing run omits confirmation.
 var ErrConfirmRequired = errors.New("real backfill requires --dry-run=false and --confirm")
 
-const createdBy = "minikms-backfill"
+// ErrVerifyReadOnly is returned when --verify is combined with a writing run.
+var ErrVerifyReadOnly = errors.New("--verify cannot be combined with --dry-run=false")
 
 // Options configures one vault layer-2 backfill.
 type Options struct {
 	DryRun  bool
 	Confirm bool
+	// Verify classifies live layer-2 blobs and reports row inventory without writing.
+	Verify bool
 	// IncludeHistoricalCA opens rows sealed to a pre-rotation Org CA or to
 	// another member's wrap and republishes them under the org-wide MKHW
 	// boundary. The default is false: only the active durable Org CA is used.
@@ -34,28 +37,38 @@ type Options struct {
 
 // Report is the count summary printed by the command.
 type Report struct {
-	Mode     string
-	Scanned  int
-	Migrated int
-	Skipped  int
-	Failed   int
+	Mode      string
+	Scanned   int
+	Migrated  int
+	Skipped   int
+	Failed    int
+	Live      int
+	Deleted   int
+	Destroyed int
+	LiveMKHW  int
+	LiveECIES int
 }
 
 func (r Report) String() string {
-	return fmt.Sprintf("mode=%s scanned=%d migrated=%d skipped=%d failed=%d\n",
-		r.Mode, r.Scanned, r.Migrated, r.Skipped, r.Failed)
+	if r.Mode == "verify" {
+		return fmt.Sprintf("mode=verify scanned=%d live=%d live_mkhw=%d live_ecies=%d deleted=%d destroyed=%d failed=%d\n",
+			r.Scanned, r.Live, r.LiveMKHW, r.LiveECIES, r.Deleted, r.Destroyed, r.Failed)
+	}
+	return fmt.Sprintf("mode=%s scanned=%d migrated=%d skipped=%d failed=%d live=%d deleted=%d destroyed=%d\n",
+		r.Mode, r.Scanned, r.Migrated, r.Skipped, r.Failed, r.Live, r.Deleted, r.Destroyed)
 }
 
 // Store is the vault and org-CA surface used by a backfill.
 type Store interface {
-	ListLatestVaultEntries(ctx context.Context) ([]*store.VaultEntry, error)
+	ListLiveVaultEntries(ctx context.Context) ([]*store.VaultEntry, error)
+	CountVaultEntries(ctx context.Context) (store.VaultRowCounts, error)
 	ListOrgIntermediateCAs(ctx context.Context, orgID string) ([]*pkistore.CertRecord, error)
 	GetOrgCAWraps(ctx context.Context, orgID string) ([]*keys.OrgCAWrapRecord, error)
 	GetCertificateBySerialWithKey(ctx context.Context, serialNumber string) (*pkistore.CertRecord, error)
-	CommitMigratedVaultEntry(ctx context.Context, source, migrated *store.VaultEntry) error
+	RewriteVaultEntryLayer2(ctx context.Context, source, migrated *store.VaultEntry) error
 }
 
-// Runner rewrites latest classical vault layer-2 blobs to MKHW.
+// Runner rewrites live classical vault layer-2 blobs to MKHW in place.
 type Runner struct {
 	store    Store
 	dek      *keys.AppDEKManager
@@ -67,8 +80,16 @@ func NewRunner(store Store, dek *keys.AppDEKManager, wrapKeys *keys.OrgWrapKeyMa
 	return &Runner{store: store, dek: dek, wrapKeys: wrapKeys}
 }
 
+var _ Store = (*store.PostgresStore)(nil)
+
 // Validate checks the hybrid flag and commit confirmation.
 func Validate(opts Options, hybridWrites bool) error {
+	if opts.Verify {
+		if !opts.DryRun {
+			return ErrVerifyReadOnly
+		}
+		return nil
+	}
 	if !hybridWrites {
 		return ErrHybridWritesDisabled
 	}
@@ -78,8 +99,9 @@ func Validate(opts Options, hybridWrites bool) error {
 	return nil
 }
 
-// Run lists the latest live vault row of each key and rewrites classical
-// ECIES layer 2 as a new MKHW version. Already-hybrid latest rows are skipped.
+// Run lists every live vault row and rewrites classical ECIES layer 2 in place
+// as MKHW. Already-hybrid live rows are skipped. Soft-deleted and destroyed
+// rows are counted and left unchanged.
 func (r *Runner) Run(ctx context.Context, opts Options, hybridWrites bool, out io.Writer) error {
 	if err := Validate(opts, hybridWrites); err != nil {
 		return err
@@ -91,8 +113,19 @@ func (r *Runner) Run(ctx context.Context, opts Options, hybridWrites bool, out i
 		out = io.Discard
 	}
 
-	rep := Report{Mode: "dry-run"}
-	if !opts.DryRun {
+	counts, err := r.store.CountVaultEntries(ctx)
+	if err != nil {
+		return err
+	}
+	rep := Report{
+		Mode:      "dry-run",
+		Live:      counts.Live,
+		Deleted:   counts.Deleted,
+		Destroyed: counts.Destroyed,
+	}
+	if opts.Verify {
+		rep.Mode = "verify"
+	} else if !opts.DryRun {
 		rep.Mode = "commit"
 	}
 	errOut := opts.Errors
@@ -100,27 +133,29 @@ func (r *Runner) Run(ctx context.Context, opts Options, hybridWrites bool, out i
 		errOut = io.Discard
 	}
 
-	entries, err := r.store.ListLatestVaultEntries(ctx)
+	entries, err := r.store.ListLiveVaultEntries(ctx)
 	if err != nil {
 		return err
 	}
 
 	for _, entry := range entries {
 		rep.Scanned++
+		if opts.Verify {
+			r.classifyLive(ctx, entry, &rep, errOut)
+			continue
+		}
 		if err := r.migrateOne(ctx, entry, opts); err != nil {
-			if errors.Is(err, errAlreadyHybrid) || errors.Is(err, store.ErrVaultSourceNotCurrent) {
+			if errors.Is(err, errAlreadyHybrid) || errors.Is(err, store.ErrVaultSourceNotLive) || errors.Is(err, store.ErrVaultSourceNotCurrent) {
 				rep.Skipped++
 				continue
 			}
 			if errors.Is(err, errHistoricalCA) {
 				rep.Skipped++
-				_, _ = fmt.Fprintf(errOut, "%s/%s/%s/%s/%d: %v\n",
-					entry.OrgID, entry.ScopeID, entry.EntryType, entry.Key, entry.Version, err)
+				logEntryErr(errOut, entry, err)
 				continue
 			}
 			rep.Failed++
-			_, _ = fmt.Fprintf(errOut, "%s/%s/%s/%s/%d: %v\n",
-				entry.OrgID, entry.ScopeID, entry.EntryType, entry.Key, entry.Version, err)
+			logEntryErr(errOut, entry, err)
 			continue
 		}
 		rep.Migrated++
@@ -130,14 +165,49 @@ func (r *Runner) Run(ctx context.Context, opts Options, hybridWrites bool, out i
 		return err
 	}
 	if rep.Failed > 0 {
-		return fmt.Errorf("backfill failed for %d of %d latest vault entries", rep.Failed, rep.Scanned)
+		return fmt.Errorf("backfill failed for %d of %d live vault entries", rep.Failed, rep.Scanned)
 	}
 	return nil
+}
+
+func logEntryErr(errOut io.Writer, entry *store.VaultEntry, err error) {
+	if entry == nil {
+		_, _ = fmt.Fprintf(errOut, "unknown-entry: %v\n", err)
+		return
+	}
+	_, _ = fmt.Fprintf(errOut, "%s/%s/%s/%s/%d: %v\n",
+		entry.OrgID, entry.ScopeID, entry.EntryType, entry.Key, entry.Version, err)
+}
+
+func (r *Runner) classifyLive(ctx context.Context, entry *store.VaultEntry, rep *Report, errOut io.Writer) {
+	layer2, err := r.openLayer2(ctx, entry)
+	if err != nil {
+		rep.Failed++
+		logEntryErr(errOut, entry, err)
+		return
+	}
+	if crypto.IsMKHW(layer2) {
+		rep.LiveMKHW++
+		return
+	}
+	rep.LiveECIES++
 }
 
 var errAlreadyHybrid = errors.New("already hybrid")
 
 var errHistoricalCA = errors.New("sealed to a historical org CA or member wrap; pass --include-historical-ca to move it to the org-wide MKHW boundary")
+
+func (r *Runner) openLayer2(ctx context.Context, entry *store.VaultEntry) ([]byte, error) {
+	if entry == nil {
+		return nil, fmt.Errorf("vault entry is required")
+	}
+	dek, err := r.dek.GetDEKByVersion(ctx, entry.OrgID, entry.ScopeID, entry.KeyVersionID)
+	if err != nil {
+		return nil, err
+	}
+	defer crypto.ZeroizeBytes(dek)
+	return openLayer3(dek, entry)
+}
 
 func (r *Runner) migrateOne(ctx context.Context, entry *store.VaultEntry, opts Options) error {
 	if entry == nil {
@@ -176,11 +246,8 @@ func (r *Runner) migrateOne(ctx context.Context, entry *store.VaultEntry, opts O
 	if err != nil {
 		return err
 	}
-	actor := createdBy
-	return r.store.CommitMigratedVaultEntry(ctx, entry, &store.VaultEntry{
+	return r.store.RewriteVaultEntryLayer2(ctx, entry, &store.VaultEntry{
 		EncryptedValue: sealed,
-		KeyVersionID:   entry.KeyVersionID,
-		CreatedBy:      &actor,
 	})
 }
 

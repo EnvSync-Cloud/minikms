@@ -1,7 +1,8 @@
-// Command minikms-backfill rewrites latest classical vault layer-2 blobs to MKHW.
+// Command minikms-backfill rewrites live classical vault layer-2 blobs to MKHW.
 //
 // Dry-run is the default. A real run requires MINIKMS_HYBRID_KEM_MODE=on,
-// --dry-run=false, and --confirm. Historical versions are left unchanged.
+// --dry-run=false, and --confirm. Every live version is rewritten in place.
+// --verify classifies live rows and reports deleted/destroyed inventory without writing.
 package main
 
 import (
@@ -76,12 +77,14 @@ func parseFlags(args []string, stderr io.Writer) (backfill.Options, error) {
 	fs.SetOutput(stderr)
 	dry := fs.Bool("dry-run", true, "decrypt-only validation without writing (default true; set --dry-run=false with --confirm to commit)")
 	ok := fs.Bool("confirm", false, "required with --dry-run=false to commit the backfill")
+	verify := fs.Bool("verify", false, "classify live layer-2 blobs and report deleted/destroyed inventory without writing")
 	hist := fs.Bool("include-historical-ca", false, "open rows sealed to a historical Org CA or another member's wrap and move them to the org-wide MKHW boundary (default false)")
 	fs.Usage = func() {
 		out := fs.Output()
-		_, _ = fmt.Fprintf(out, "usage: minikms-backfill [--dry-run=false --confirm] [--include-historical-ca]\n\n")
-		_, _ = fmt.Fprintf(out, "Rewrites the latest live vault entry of each key from P-384 ECIES layer 2 to MKHW (X-Wing).\n")
-		_, _ = fmt.Fprintf(out, "Requires MINIKMS_HYBRID_KEM_MODE=on. Already-hybrid latest versions are skipped.\n")
+		_, _ = fmt.Fprintf(out, "usage: minikms-backfill [--dry-run=false --confirm] [--include-historical-ca] [--verify]\n\n")
+		_, _ = fmt.Fprintf(out, "Rewrites every live vault entry (all versions; deleted_at IS NULL AND destroyed = FALSE) from P-384 ECIES layer 2 to MKHW (X-Wing) in place.\n")
+		_, _ = fmt.Fprintf(out, "A commit requires MINIKMS_HYBRID_KEM_MODE=on. Already-hybrid live rows are skipped. Soft-deleted and destroyed rows are not rewritten.\n")
+		_, _ = fmt.Fprintf(out, "--verify is read-only, does not require hybrid mode, and reports live_mkhw / live_ecies plus deleted and destroyed counts.\n")
 		_, _ = fmt.Fprintf(out, "By default only the active durable Org CA is used. Pass --include-historical-ca to recover rows sealed to a pre-rotation CA or a cross-member wrap.\n")
 		_, _ = fmt.Fprintf(out, "Root key: MINIKMS_ROOT_KEY_FILE or MINIKMS_ROOT_KEY.\n")
 		_, _ = fmt.Fprintf(out, "Database: MINIKMS_DB_URL\n")
@@ -94,5 +97,5 @@ func parseFlags(args []string, stderr io.Writer) (backfill.Options, error) {
 	if fs.NArg() != 0 {
 		return backfill.Options{}, fmt.Errorf("unexpected arguments")
 	}
-	return backfill.Options{DryRun: *dry, Confirm: *ok, IncludeHistoricalCA: *hist}, nil
+	return backfill.Options{DryRun: *dry, Confirm: *ok, Verify: *verify, IncludeHistoricalCA: *hist}, nil
 }

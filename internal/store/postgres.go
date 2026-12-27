@@ -44,6 +44,17 @@ type VaultEntry struct {
 // captured source version is no longer the latest live row.
 var ErrVaultSourceNotCurrent = errors.New("vault source is no longer the latest live version")
 
+// ErrVaultSourceNotLive is returned when an in-place layer-2 rewrite finds the
+// captured source version is missing, soft-deleted, or destroyed.
+var ErrVaultSourceNotLive = errors.New("vault source is no longer a live row")
+
+// VaultRowCounts is the inventory of vault_entries rows by liveness.
+type VaultRowCounts struct {
+	Live      int
+	Deleted   int
+	Destroyed int
+}
+
 const vaultAdvisoryLockSQL = `SELECT pg_advisory_xact_lock(hashtextextended('minikms:vault:' || $1 || ':' || $2 || ':' || $3 || ':' || $4 || ':' || $5, 0))`
 
 // machineSessionAdvisoryLockSQL serializes persist+retain for one org+subject
@@ -1007,6 +1018,45 @@ func (s *PostgresStore) CommitMigratedVaultEntry(ctx context.Context, source, mi
 	return tx.Commit(ctx)
 }
 
+// RewriteVaultEntryLayer2 replaces encrypted_value on the captured live version
+// in place. Historical live versions stay at their version numbers so point-in-time
+// reads keep working after a hybrid backfill.
+func (s *PostgresStore) RewriteVaultEntryLayer2(ctx context.Context, source, migrated *VaultEntry) error {
+	if source == nil || migrated == nil {
+		return fmt.Errorf("source and migrated vault entries are required")
+	}
+	if migrated.EncryptedValue == nil {
+		return fmt.Errorf("migrated encrypted value is required")
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockVaultKey(ctx, tx, source.OrgID, source.ScopeID, source.EntryType, source.Key, source.EnvTypeID); err != nil {
+		return err
+	}
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE vault_entries
+		SET encrypted_value = $1
+		WHERE org_id = $2 AND scope_id = $3 AND entry_type = $4 AND key = $5
+		  AND env_type_id IS NOT DISTINCT FROM $6
+		  AND version = $7
+		  AND destroyed = FALSE AND deleted_at IS NULL`,
+		migrated.EncryptedValue, source.OrgID, source.ScopeID, source.EntryType, source.Key,
+		source.EnvTypeID, source.Version)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrVaultSourceNotLive
+	}
+	return tx.Commit(ctx)
+}
+
 // GetLatestVaultEntry returns the latest non-deleted, non-destroyed version of a vault entry.
 func (s *PostgresStore) GetLatestVaultEntry(ctx context.Context, orgID, scopeID, entryType, key string, envTypeID *string) (*VaultEntry, error) {
 	var row pgx.Row
@@ -1378,6 +1428,43 @@ func (s *PostgresStore) ListLatestVaultEntries(ctx context.Context) ([]*VaultEnt
 		out = append(out, &e)
 	}
 	return out, rows.Err()
+}
+
+// ListLiveVaultEntries returns every live vault row, including non-latest versions.
+func (s *PostgresStore) ListLiveVaultEntries(ctx context.Context) ([]*VaultEntry, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, org_id, scope_id, entry_type, key, env_type_id, encrypted_value,
+			key_version_id, version, created_at, deleted_at, destroyed, created_by
+		FROM vault_entries
+		WHERE destroyed = FALSE AND deleted_at IS NULL
+		ORDER BY org_id, scope_id, entry_type, key, env_type_id, version`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*VaultEntry
+	for rows.Next() {
+		var e VaultEntry
+		if err := rows.Scan(&e.ID, &e.OrgID, &e.ScopeID, &e.EntryType, &e.Key, &e.EnvTypeID,
+			&e.EncryptedValue, &e.KeyVersionID, &e.Version, &e.CreatedAt, &e.DeletedAt,
+			&e.Destroyed, &e.CreatedBy); err != nil {
+			return nil, err
+		}
+		out = append(out, &e)
+	}
+	return out, rows.Err()
+}
+
+// CountVaultEntries returns live, soft-deleted, and destroyed vault row counts.
+func (s *PostgresStore) CountVaultEntries(ctx context.Context) (VaultRowCounts, error) {
+	var c VaultRowCounts
+	err := s.pool.QueryRow(ctx, `
+		SELECT
+			COUNT(*) FILTER (WHERE destroyed = FALSE AND deleted_at IS NULL),
+			COUNT(*) FILTER (WHERE destroyed = FALSE AND deleted_at IS NOT NULL),
+			COUNT(*) FILTER (WHERE destroyed = TRUE)
+		FROM vault_entries`).Scan(&c.Live, &c.Deleted, &c.Destroyed)
+	return c, err
 }
 
 // --- OrgSecurityPolicy interface implementation ---
