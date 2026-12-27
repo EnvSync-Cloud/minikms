@@ -11,8 +11,8 @@ import (
 
 func TestParseFlagsDefaults(t *testing.T) {
 	opts, err := parseFlags(nil, io.Discard)
-	if err != nil || !opts.DryRun || opts.Confirm || opts.IncludeHistoricalCA {
-		t.Fatalf("dry=%t confirm=%t hist=%t err=%v", opts.DryRun, opts.Confirm, opts.IncludeHistoricalCA, err)
+	if err != nil || !opts.DryRun || opts.Confirm || opts.IncludeHistoricalCA || opts.Verify {
+		t.Fatalf("dry=%t confirm=%t hist=%t verify=%t err=%v", opts.DryRun, opts.Confirm, opts.IncludeHistoricalCA, opts.Verify, err)
 	}
 	opts, err = parseFlags([]string{"--dry-run=false", "--confirm"}, io.Discard)
 	if err != nil || opts.DryRun || !opts.Confirm || opts.IncludeHistoricalCA {
@@ -21,6 +21,10 @@ func TestParseFlagsDefaults(t *testing.T) {
 	opts, err = parseFlags([]string{"--include-historical-ca"}, io.Discard)
 	if err != nil || !opts.DryRun || !opts.IncludeHistoricalCA {
 		t.Fatalf("dry=%t hist=%t err=%v", opts.DryRun, opts.IncludeHistoricalCA, err)
+	}
+	opts, err = parseFlags([]string{"--verify"}, io.Discard)
+	if err != nil || !opts.DryRun || !opts.Verify {
+		t.Fatalf("dry=%t verify=%t err=%v", opts.DryRun, opts.Verify, err)
 	}
 }
 
@@ -38,6 +42,9 @@ func TestParseFlagsDryRunHelp(t *testing.T) {
 	}
 	if !bytes.Contains(stderr.Bytes(), []byte("include-historical-ca")) {
 		t.Fatalf("help missing --include-historical-ca: %q", stderr.String())
+	}
+	if !bytes.Contains(stderr.Bytes(), []byte("verify")) {
+		t.Fatalf("help missing --verify: %q", stderr.String())
 	}
 }
 

@@ -166,13 +166,16 @@ incompatible with current ECDH-only BYOK clients until the app-repo AC-8
 client work. `ClientSideDecrypt` returns `FailedPrecondition` when the member
 wrap is MKHM.
 
-`minikms-backfill` rewrites the latest live vault entry of each key from P-384
-ECIES layer 2 to MKHW. Dry-run is the default. A commit requires
-`MINIKMS_HYBRID_KEM_MODE=on`, `--dry-run=false`, and `--confirm`. By default
-the command opens ECIES using only the active durable Org CA. Rows sealed to a
-pre-rotation historical Org CA, or recoverable only through another member's
-wrap, are skipped. Pass `--include-historical-ca` only when you explicitly
-intend to move those rows onto the org-wide MKHW managed-read boundary.
+`minikms-backfill` rewrites every live vault entry (all versions; `deleted_at IS
+NULL AND destroyed = FALSE`) from P-384 ECIES layer 2 to MKHW in place. Dry-run
+is the default. A commit requires `MINIKMS_HYBRID_KEM_MODE=on`,
+`--dry-run=false`, and `--confirm`. `--verify` classifies live rows as MKHW or
+ECIES and reports soft-deleted and destroyed inventory counts without writing.
+By default the command opens ECIES using only the active durable Org CA. Rows
+sealed to a pre-rotation historical Org CA, or recoverable only through another
+member's wrap, are skipped. Pass `--include-historical-ca` only when you
+explicitly intend to move those rows onto the org-wide MKHW managed-read
+boundary. Soft-deleted and destroyed rows are not rewritten.
 
 ## Deployment
 
