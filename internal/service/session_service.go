@@ -891,14 +891,19 @@ type machineSessionRetention struct {
 	extraSubjectHashes []string
 }
 
-func requireMachineSessionReadScopes(scopes []string) error {
+// requireMachineSessionScopes allows vault:read on every machine session.
+// vault:write is allowed only when envID is empty. Raw KMS Encrypt has no
+// environment field, so an env-bound token cannot be checked there and stays
+// read-only. Delete and PKI scopes stay rejected.
+func requireMachineSessionScopes(scopes []string, envID string) error {
 	for _, scope := range scopes {
-		if scope == "" {
+		if scope == "" || scope == "vault:read" {
 			continue
 		}
-		if scope != "vault:read" {
-			return invalidArgument("machine sessions are read-only")
+		if scope == "vault:write" && envID == "" {
+			continue
 		}
+		return invalidArgument("machine session scope is not allowed")
 	}
 	return nil
 }
@@ -921,6 +926,10 @@ func (s *SessionService) requireActiveBackingCert(ctx context.Context, serial st
 // IssueMachineSessionForCaller mints a workload session for the authenticated
 // service principal. Member and user sessions cannot issue one. Identity and
 // certificate serial come from the caller, not from the request.
+//
+// An empty env_id may request vault:read and vault:write. An env_id may
+// request vault:read only, because raw KMS Encrypt cannot enforce env.
+// vault:delete and PKI scopes are rejected.
 //
 // Machine sessions are scoped to one (app, env) tuple. Reissue keeps at most
 // maxConcurrentMachineSessions live tokens for that tuple and revokes this
@@ -945,7 +954,7 @@ func (s *SessionService) IssueMachineSessionForCaller(ctx context.Context, appID
 	if appID == "" {
 		return nil, invalidArgument("app_id is required")
 	}
-	if err := requireMachineSessionReadScopes(scopes); err != nil {
+	if err := requireMachineSessionScopes(scopes, envID); err != nil {
 		return nil, err
 	}
 	cert, err := s.requireActiveBackingCert(ctx, principal.CertSerial)

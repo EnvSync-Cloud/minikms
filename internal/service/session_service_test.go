@@ -959,17 +959,21 @@ func TestIssueMachineSessionForCaller_RejectsMutationScopes(t *testing.T) {
 	storeActiveMemberCert(t, certStore, "org-1", "abc123")
 	ctx := machineServicePrincipal("org-1", "abc123")
 	for _, scopes := range [][]string{
-		{"vault:write"},
 		{"vault:delete"},
 		{"pki:issue"},
-		{"vault:read", "vault:write"},
 		{"vault:read", "vault:delete"},
+		{"vault:write", "vault:delete"},
 	} {
 		if _, err := svc.IssueMachineSessionForCaller(ctx, "app-1", "", scopes); err == nil {
 			t.Fatalf("mutation scopes %v were accepted", scopes)
 		} else {
 			assertErrorKind(t, err, ErrorInvalidArgument)
 		}
+	}
+	if _, err := svc.IssueMachineSessionForCaller(ctx, "app-1", "prod", []string{"vault:write"}); err == nil {
+		t.Fatal("env-bound vault:write was accepted")
+	} else {
+		assertErrorKind(t, err, ErrorInvalidArgument)
 	}
 	resp, err := svc.IssueMachineSessionForCaller(ctx, "app-1", "", []string{"vault:read"})
 	if err != nil {
@@ -981,6 +985,34 @@ func TestIssueMachineSessionForCaller_RejectsMutationScopes(t *testing.T) {
 	}
 	if !HasScope(validated, "vault:read") || HasScope(validated, "vault:write") || HasScope(validated, "vault:delete") {
 		t.Fatalf("scopes = %v", validated.Scopes)
+	}
+}
+
+func TestIssueMachineSessionForCaller_AllowsAppScopedWrite(t *testing.T) {
+	svc, _, certStore, _ := setupTestSessionService(t)
+	storeActiveMemberCert(t, certStore, "org-1", "abc123")
+	ctx := machineServicePrincipal("org-1", "abc123")
+	resp, err := svc.IssueMachineSessionForCaller(ctx, "cert-id", "", []string{"vault:write"})
+	if err != nil {
+		t.Fatalf("IssueMachineSessionForCaller: %v", err)
+	}
+	validated, err := svc.ValidateSession(context.Background(), &ValidateSessionRequest{SessionToken: resp.SessionToken})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !HasScope(validated, "vault:write") || HasScope(validated, "vault:delete") || HasScope(validated, "pki:issue") {
+		t.Fatalf("scopes = %v", validated.Scopes)
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.Split(resp.SessionToken, ".")[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(payload)
+	if !strings.Contains(body, `"kind":"machine"`) || !strings.Contains(body, `"app":"cert-id"`) {
+		t.Fatalf("claims = %s", payload)
+	}
+	if strings.Contains(body, `"env":`) && !strings.Contains(body, `"env":""`) {
+		t.Fatalf("write token must not carry a non-empty env claim: %s", payload)
 	}
 }
 
