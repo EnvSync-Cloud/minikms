@@ -28,6 +28,10 @@ type VaultStore interface {
 	// Vault entry CRUD
 	WriteVaultEntry(ctx context.Context, entry *store.VaultEntry) error
 	GetLatestVaultEntry(ctx context.Context, orgID, scopeID, entryType, key string, envTypeID *string) (*store.VaultEntry, error)
+	// GetLatestVaultEntriesByKeys returns the latest live row for each requested
+	// key in one query. Keys with no live row are omitted. Every returned row
+	// must match orgID, scopeID, entryType, and envTypeID.
+	GetLatestVaultEntriesByKeys(ctx context.Context, orgID, scopeID, entryType string, envTypeID *string, keys []string) ([]*store.VaultEntry, error)
 	GetVaultEntryVersion(ctx context.Context, orgID, scopeID, entryType, key string, envTypeID *string, version int) (*store.VaultEntry, error)
 	GetNextVaultVersion(ctx context.Context, orgID, scopeID, entryType, key string, envTypeID *string) (int, error)
 	SoftDeleteVaultEntry(ctx context.Context, orgID, scopeID, entryType, key string, envTypeID *string) error
@@ -236,7 +240,7 @@ func (v *VaultService) Read(ctx context.Context, sessionToken string, req *Vault
 		return nil, NewDomainError(ErrorNotFound, "vault entry not found", nil)
 	}
 
-	return v.decryptEntry(ctx, session, entry, req.ClientSideDecrypt)
+	return v.decryptEntry(ctx, session, entry, req.ClientSideDecrypt, nil, true)
 }
 
 // VaultReadVersionRequest represents a request to read a specific version.
@@ -277,7 +281,7 @@ func (v *VaultService) ReadVersion(ctx context.Context, sessionToken string, req
 		return nil, NewDomainError(ErrorNotFound, "vault entry version not found", nil)
 	}
 
-	return v.decryptEntry(ctx, session, entry, req.ClientSideDecrypt)
+	return v.decryptEntry(ctx, session, entry, req.ClientSideDecrypt, nil, true)
 }
 
 // VaultDeleteRequest represents a soft delete request.
@@ -514,16 +518,24 @@ func classifyMKHWError(err error) error {
 }
 
 // decryptEntry performs KMS unwrap (Layer 3) and optionally ECIES unwrap (Layer 2).
-func (v *VaultService) decryptEntry(ctx context.Context, session *ValidateSessionResponse, entry *store.VaultEntry, clientSideDecrypt bool) (*VaultReadResponse, error) {
-	// Layer 3: KMS unwrap
-	dek, err := v.dekManager.GetDEKByVersion(ctx, entry.OrgID, entry.ScopeID, entry.KeyVersionID)
+// scratch caches DEKs and org-CA material for the caller. A nil scratch is
+// owned by this call and wiped before return. logRead records a per-key audit
+// row; BatchRead passes false and writes one summary instead.
+func (v *VaultService) decryptEntry(ctx context.Context, session *ValidateSessionResponse, entry *store.VaultEntry, clientSideDecrypt bool, scratch *readScratch, logRead bool) (*VaultReadResponse, error) {
+	if scratch == nil {
+		scratch = newReadScratch()
+		defer scratch.close()
+	}
+
+	// Layer 3: KMS unwrap. The plaintext DEK stays in scratch until close so
+	// keys that share a version do not hit Postgres or HKDF again.
+	dek, err := scratch.dek(ctx, v, entry.OrgID, entry.ScopeID, entry.KeyVersionID)
 	if err != nil {
 		if errors.Is(err, keys.ErrKeyVersionNotFound) || errors.Is(err, keys.ErrKeyVersionRequired) {
 			return nil, NewDomainError(ErrorFailedPrecondition, "vault entry key version is unavailable", err)
 		}
 		return nil, internalError("failed to get vault entry key version", err)
 	}
-	defer zeroize(dek)
 
 	inner, err := decryptVaultKMS(dek, entry)
 	if err != nil {
@@ -558,15 +570,17 @@ func (v *VaultService) decryptEntry(ctx context.Context, session *ValidateSessio
 			return nil, classifyMKHWError(err)
 		}
 		resp.EncryptedValue = plain
-		_ = v.auditLogger.Log(ctx, entry.OrgID, "vault_read", session.MemberID,
-			fmt.Sprintf("Read %s/%s/%s v%d with key version %s",
-				entry.ScopeID, entry.EntryType, entry.Key, entry.Version, entry.KeyVersionID), "")
+		if logRead {
+			_ = v.auditLogger.Log(ctx, entry.OrgID, "vault_read", session.MemberID,
+				fmt.Sprintf("Read %s/%s/%s v%d with key version %s",
+					entry.ScopeID, entry.EntryType, entry.Key, entry.Version, entry.KeyVersionID), "")
+		}
 		return resp, nil
 	}
 
 	if clientSideDecrypt {
 		// BYOK path: return ECIES blob + member wrap data for client-side decryption
-		ephPub, wrappedKey, err := v.orgCAWrapMgr.GetWrapData(ctx, entry.OrgID, session.MemberID)
+		ephPub, wrappedKey, err := scratch.wrapData(ctx, v, entry.OrgID, session.MemberID)
 		if err != nil {
 			if errors.Is(err, keys.ErrOrgCAWrapNotFound) || errors.Is(err, keys.ErrOrgCAWrapRevoked) {
 				return nil, NewDomainError(ErrorFailedPrecondition, "member key wrapping is not available", err)
@@ -583,11 +597,11 @@ func (v *VaultService) decryptEntry(ctx context.Context, session *ValidateSessio
 	} else {
 		// Managed path: server-side ECIES unwrap using member's managed key
 		// The server needs the member's private key to unwrap the Org CA key
-		orgCAPrivKey, unwrapErr := v.unwrapOrgCAForManagedMember(ctx, entry.OrgID, session.MemberID)
+		orgCAPrivKey, unwrapErr := scratch.memberOrgCA(ctx, v, entry.OrgID, session.MemberID)
 		if unwrapErr != nil {
 			orgCAPrivKey = nil
 		}
-		rsaBlob, err := v.decryptVaultECIES(ctx, entry.OrgID, orgCAPrivKey, inner)
+		rsaBlob, err := v.decryptVaultECIES(ctx, scratch, entry.OrgID, orgCAPrivKey, inner)
 		if err != nil {
 			if unwrapErr != nil {
 				return nil, unwrapErr
@@ -598,9 +612,11 @@ func (v *VaultService) decryptEntry(ctx context.Context, session *ValidateSessio
 		resp.EncryptedValue = rsaBlob // Layer 1 output for envsync-api to handle
 	}
 
-	_ = v.auditLogger.Log(ctx, entry.OrgID, "vault_read", session.MemberID,
-		fmt.Sprintf("Read %s/%s/%s v%d with key version %s",
-			entry.ScopeID, entry.EntryType, entry.Key, entry.Version, entry.KeyVersionID), "")
+	if logRead {
+		_ = v.auditLogger.Log(ctx, entry.OrgID, "vault_read", session.MemberID,
+			fmt.Sprintf("Read %s/%s/%s v%d with key version %s",
+				entry.ScopeID, entry.EntryType, entry.Key, entry.Version, entry.KeyVersionID), "")
+	}
 
 	return resp, nil
 }
@@ -630,7 +646,7 @@ func decryptVaultKMS(dek []byte, entry *store.VaultEntry) ([]byte, error) {
 // storage is tried. That happens after a CA rotation when new writes use the
 // new certificate and existing member wraps still hold the previous key, or
 // the reverse.
-func (v *VaultService) decryptVaultECIES(ctx context.Context, orgID string, memberOrgCA *ecdsa.PrivateKey, eciesOutput []byte) ([]byte, error) {
+func (v *VaultService) decryptVaultECIES(ctx context.Context, scratch *readScratch, orgID string, memberOrgCA *ecdsa.PrivateKey, eciesOutput []byte) ([]byte, error) {
 	var first error
 	if memberOrgCA != nil {
 		plain, err := crypto.ECIESDecrypt(memberOrgCA, eciesOutput, "envsync-ecies-v1", orgID, []byte(orgID))
@@ -639,9 +655,23 @@ func (v *VaultService) decryptVaultECIES(ctx context.Context, orgID string, memb
 		}
 		first = err
 	}
-	plain, err := v.eciesDecryptWithDurableOrgCA(ctx, orgID, eciesOutput)
-	if err == nil {
-		return plain, nil
+	var plain []byte
+	var err error
+	if scratch != nil {
+		key, loadErr := scratch.durableOrgCA(ctx, v, orgID)
+		if loadErr == nil && key != nil {
+			plain, err = crypto.ECIESDecrypt(key, eciesOutput, "envsync-ecies-v1", orgID, []byte(orgID))
+			if err == nil {
+				return plain, nil
+			}
+		} else {
+			err = loadErr
+		}
+	} else {
+		plain, err = v.eciesDecryptWithDurableOrgCA(ctx, orgID, eciesOutput)
+		if err == nil {
+			return plain, nil
+		}
 	}
 	if first != nil {
 		return nil, internalError("ECIES decryption failed", first)
@@ -649,7 +679,7 @@ func (v *VaultService) decryptVaultECIES(ctx context.Context, orgID string, memb
 	return nil, internalError("ECIES decryption failed", err)
 }
 
-func (v *VaultService) eciesDecryptWithDurableOrgCA(ctx context.Context, orgID string, eciesOutput []byte) ([]byte, error) {
+func (v *VaultService) loadDurableOrgCA(ctx context.Context, orgID string) (*ecdsa.PrivateKey, error) {
 	if v.dekManager == nil {
 		return nil, fmt.Errorf("dek manager is not configured")
 	}
@@ -666,7 +696,11 @@ func (v *VaultService) eciesDecryptWithDurableOrgCA(ctx context.Context, orgID s
 		return nil, err
 	}
 	defer crypto.ZeroizeBytes(keyBytes)
-	orgCAKey, err := crypto.UnmarshalECPrivateKey(keyBytes)
+	return crypto.UnmarshalECPrivateKey(keyBytes)
+}
+
+func (v *VaultService) eciesDecryptWithDurableOrgCA(ctx context.Context, orgID string, eciesOutput []byte) ([]byte, error) {
+	orgCAKey, err := v.loadDurableOrgCA(ctx, orgID)
 	if err != nil {
 		return nil, err
 	}

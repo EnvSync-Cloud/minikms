@@ -65,6 +65,43 @@ func TestAppDEKManager_GetDEKByVersion(t *testing.T) {
 	}
 }
 
+func TestAppDEKManager_GetDEKsByVersionOneLookup(t *testing.T) {
+	ctx := context.Background()
+	mgr, store := setupDEKTest(t)
+	_, oldID, err := mgr.GetOrCreateDEK(ctx, "org1", "app1")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := mgr.RotateDEK(ctx, "org1", "app1"); err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	_, newID, err := mgr.GetOrCreateDEK(ctx, "org1", "app1")
+	if err != nil {
+		t.Fatalf("active: %v", err)
+	}
+	before := store.BatchCalls()
+	got, errs, err := mgr.GetDEKsByVersion(ctx, "org1", "app1", []string{oldID, newID, oldID, "missing"})
+	if err != nil {
+		t.Fatalf("GetDEKsByVersion: %v", err)
+	}
+	if store.BatchCalls()-before != 1 {
+		t.Fatalf("batch lookups = %d, want 1", store.BatchCalls()-before)
+	}
+	if len(got) != 2 {
+		t.Fatalf("unwrapped %d keys, want 2", len(got))
+	}
+	if !errors.Is(errs["missing"], keys.ErrKeyVersionNotFound) {
+		t.Fatalf("missing error = %v", errs["missing"])
+	}
+	other, otherErrs, err := mgr.GetDEKsByVersion(ctx, "org2", "app1", []string{oldID})
+	if err != nil {
+		t.Fatalf("wrong org: %v", err)
+	}
+	if len(other) != 0 || !errors.Is(otherErrs[oldID], keys.ErrKeyVersionNotFound) {
+		t.Fatalf("wrong org got %d errs %v", len(other), otherErrs)
+	}
+}
+
 func TestAppDEKManager_GetOrCreateDEK(t *testing.T) {
 	ctx := context.Background()
 

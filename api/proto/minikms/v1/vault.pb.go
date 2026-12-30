@@ -1143,6 +1143,208 @@ func (x *VaultVersionEntry) GetDestroyed() bool {
 	return false
 }
 
+type VaultBatchReadRequest struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	OrgId     string                 `protobuf:"bytes,1,opt,name=org_id,json=orgId,proto3" json:"org_id,omitempty"`
+	ScopeId   string                 `protobuf:"bytes,2,opt,name=scope_id,json=scopeId,proto3" json:"scope_id,omitempty"`         // app_id, applied to every key
+	EntryType string                 `protobuf:"bytes,3,opt,name=entry_type,json=entryType,proto3" json:"entry_type,omitempty"`   // "env", "secret", "gpg"
+	EnvTypeId string                 `protobuf:"bytes,4,opt,name=env_type_id,json=envTypeId,proto3" json:"env_type_id,omitempty"` // applied to every key; empty means the null env
+	Keys      []string               `protobuf:"bytes,5,rep,name=keys,proto3" json:"keys,omitempty"`                              // 1 to 200 keys, result order matches this list
+	// Same meaning as VaultReadRequest.client_side_decrypt, for every key.
+	ClientSideDecrypt bool `protobuf:"varint,6,opt,name=client_side_decrypt,json=clientSideDecrypt,proto3" json:"client_side_decrypt,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *VaultBatchReadRequest) Reset() {
+	*x = VaultBatchReadRequest{}
+	mi := &file_api_proto_minikms_v1_vault_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VaultBatchReadRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VaultBatchReadRequest) ProtoMessage() {}
+
+func (x *VaultBatchReadRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_minikms_v1_vault_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VaultBatchReadRequest.ProtoReflect.Descriptor instead.
+func (*VaultBatchReadRequest) Descriptor() ([]byte, []int) {
+	return file_api_proto_minikms_v1_vault_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *VaultBatchReadRequest) GetOrgId() string {
+	if x != nil {
+		return x.OrgId
+	}
+	return ""
+}
+
+func (x *VaultBatchReadRequest) GetScopeId() string {
+	if x != nil {
+		return x.ScopeId
+	}
+	return ""
+}
+
+func (x *VaultBatchReadRequest) GetEntryType() string {
+	if x != nil {
+		return x.EntryType
+	}
+	return ""
+}
+
+func (x *VaultBatchReadRequest) GetEnvTypeId() string {
+	if x != nil {
+		return x.EnvTypeId
+	}
+	return ""
+}
+
+func (x *VaultBatchReadRequest) GetKeys() []string {
+	if x != nil {
+		return x.Keys
+	}
+	return nil
+}
+
+func (x *VaultBatchReadRequest) GetClientSideDecrypt() bool {
+	if x != nil {
+		return x.ClientSideDecrypt
+	}
+	return false
+}
+
+type VaultBatchReadResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Items         []*VaultBatchReadItem  `protobuf:"bytes,1,rep,name=items,proto3" json:"items,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *VaultBatchReadResponse) Reset() {
+	*x = VaultBatchReadResponse{}
+	mi := &file_api_proto_minikms_v1_vault_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VaultBatchReadResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VaultBatchReadResponse) ProtoMessage() {}
+
+func (x *VaultBatchReadResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_minikms_v1_vault_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VaultBatchReadResponse.ProtoReflect.Descriptor instead.
+func (*VaultBatchReadResponse) Descriptor() ([]byte, []int) {
+	return file_api_proto_minikms_v1_vault_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *VaultBatchReadResponse) GetItems() []*VaultBatchReadItem {
+	if x != nil {
+		return x.Items
+	}
+	return nil
+}
+
+type VaultBatchReadItem struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Key   string                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	// Set when error_code is empty.
+	Entry *VaultReadResponse `protobuf:"bytes,2,opt,name=entry,proto3" json:"entry,omitempty"`
+	// Empty on success. Otherwise a stable domain code:
+	// not_found, failed_precondition, invalid_argument, internal,
+	// permission_denied, unauthenticated, resource_exhausted.
+	ErrorCode string `protobuf:"bytes,3,opt,name=error_code,json=errorCode,proto3" json:"error_code,omitempty"`
+	// Client-safe message. No other tenant's data.
+	ErrorMessage  string `protobuf:"bytes,4,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *VaultBatchReadItem) Reset() {
+	*x = VaultBatchReadItem{}
+	mi := &file_api_proto_minikms_v1_vault_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VaultBatchReadItem) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VaultBatchReadItem) ProtoMessage() {}
+
+func (x *VaultBatchReadItem) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_minikms_v1_vault_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VaultBatchReadItem.ProtoReflect.Descriptor instead.
+func (*VaultBatchReadItem) Descriptor() ([]byte, []int) {
+	return file_api_proto_minikms_v1_vault_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *VaultBatchReadItem) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *VaultBatchReadItem) GetEntry() *VaultReadResponse {
+	if x != nil {
+		return x.Entry
+	}
+	return nil
+}
+
+func (x *VaultBatchReadItem) GetErrorCode() string {
+	if x != nil {
+		return x.ErrorCode
+	}
+	return ""
+}
+
+func (x *VaultBatchReadItem) GetErrorMessage() string {
+	if x != nil {
+		return x.ErrorMessage
+	}
+	return ""
+}
+
 var File_api_proto_minikms_v1_vault_proto protoreflect.FileDescriptor
 
 const file_api_proto_minikms_v1_vault_proto_rawDesc = "" +
@@ -1251,7 +1453,23 @@ const file_api_proto_minikms_v1_vault_proto_rawDesc = "" +
 	"\n" +
 	"created_by\x18\x04 \x01(\tR\tcreatedBy\x12\x18\n" +
 	"\adeleted\x18\x05 \x01(\bR\adeleted\x12\x1c\n" +
-	"\tdestroyed\x18\x06 \x01(\bR\tdestroyed2\x9a\x04\n" +
+	"\tdestroyed\x18\x06 \x01(\bR\tdestroyed\"\xcc\x01\n" +
+	"\x15VaultBatchReadRequest\x12\x15\n" +
+	"\x06org_id\x18\x01 \x01(\tR\x05orgId\x12\x19\n" +
+	"\bscope_id\x18\x02 \x01(\tR\ascopeId\x12\x1d\n" +
+	"\n" +
+	"entry_type\x18\x03 \x01(\tR\tentryType\x12\x1e\n" +
+	"\venv_type_id\x18\x04 \x01(\tR\tenvTypeId\x12\x12\n" +
+	"\x04keys\x18\x05 \x03(\tR\x04keys\x12.\n" +
+	"\x13client_side_decrypt\x18\x06 \x01(\bR\x11clientSideDecrypt\"N\n" +
+	"\x16VaultBatchReadResponse\x124\n" +
+	"\x05items\x18\x01 \x03(\v2\x1e.minikms.v1.VaultBatchReadItemR\x05items\"\x9f\x01\n" +
+	"\x12VaultBatchReadItem\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x123\n" +
+	"\x05entry\x18\x02 \x01(\v2\x1d.minikms.v1.VaultReadResponseR\x05entry\x12\x1d\n" +
+	"\n" +
+	"error_code\x18\x03 \x01(\tR\terrorCode\x12#\n" +
+	"\rerror_message\x18\x04 \x01(\tR\ferrorMessage2\xee\x04\n" +
 	"\fVaultService\x12F\n" +
 	"\x05Write\x12\x1d.minikms.v1.VaultWriteRequest\x1a\x1e.minikms.v1.VaultWriteResponse\x12C\n" +
 	"\x04Read\x12\x1c.minikms.v1.VaultReadRequest\x1a\x1d.minikms.v1.VaultReadResponse\x12Q\n" +
@@ -1259,7 +1477,8 @@ const file_api_proto_minikms_v1_vault_proto_rawDesc = "" +
 	"\x06Delete\x12\x1e.minikms.v1.VaultDeleteRequest\x1a\x1f.minikms.v1.VaultDeleteResponse\x12L\n" +
 	"\aDestroy\x12\x1f.minikms.v1.VaultDestroyRequest\x1a .minikms.v1.VaultDestroyResponse\x12C\n" +
 	"\x04List\x12\x1c.minikms.v1.VaultListRequest\x1a\x1d.minikms.v1.VaultListResponse\x12L\n" +
-	"\aHistory\x12\x1f.minikms.v1.VaultHistoryRequest\x1a .minikms.v1.VaultHistoryResponseBAZ?github.com/envsync-cloud/minikms/api/proto/minikms/v1;minikmsv1b\x06proto3"
+	"\aHistory\x12\x1f.minikms.v1.VaultHistoryRequest\x1a .minikms.v1.VaultHistoryResponse\x12R\n" +
+	"\tBatchRead\x12!.minikms.v1.VaultBatchReadRequest\x1a\".minikms.v1.VaultBatchReadResponseBAZ?github.com/envsync-cloud/minikms/api/proto/minikms/v1;minikmsv1b\x06proto3"
 
 var (
 	file_api_proto_minikms_v1_vault_proto_rawDescOnce sync.Once
@@ -1273,7 +1492,7 @@ func file_api_proto_minikms_v1_vault_proto_rawDescGZIP() []byte {
 	return file_api_proto_minikms_v1_vault_proto_rawDescData
 }
 
-var file_api_proto_minikms_v1_vault_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
+var file_api_proto_minikms_v1_vault_proto_msgTypes = make([]protoimpl.MessageInfo, 18)
 var file_api_proto_minikms_v1_vault_proto_goTypes = []any{
 	(*VaultWriteRequest)(nil),       // 0: minikms.v1.VaultWriteRequest
 	(*VaultWriteResponse)(nil),      // 1: minikms.v1.VaultWriteResponse
@@ -1290,34 +1509,41 @@ var file_api_proto_minikms_v1_vault_proto_goTypes = []any{
 	(*VaultHistoryRequest)(nil),     // 12: minikms.v1.VaultHistoryRequest
 	(*VaultHistoryResponse)(nil),    // 13: minikms.v1.VaultHistoryResponse
 	(*VaultVersionEntry)(nil),       // 14: minikms.v1.VaultVersionEntry
-	(*timestamppb.Timestamp)(nil),   // 15: google.protobuf.Timestamp
+	(*VaultBatchReadRequest)(nil),   // 15: minikms.v1.VaultBatchReadRequest
+	(*VaultBatchReadResponse)(nil),  // 16: minikms.v1.VaultBatchReadResponse
+	(*VaultBatchReadItem)(nil),      // 17: minikms.v1.VaultBatchReadItem
+	(*timestamppb.Timestamp)(nil),   // 18: google.protobuf.Timestamp
 }
 var file_api_proto_minikms_v1_vault_proto_depIdxs = []int32{
-	15, // 0: minikms.v1.VaultReadResponse.created_at:type_name -> google.protobuf.Timestamp
+	18, // 0: minikms.v1.VaultReadResponse.created_at:type_name -> google.protobuf.Timestamp
 	11, // 1: minikms.v1.VaultListResponse.entries:type_name -> minikms.v1.VaultListEntry
-	15, // 2: minikms.v1.VaultListEntry.created_at:type_name -> google.protobuf.Timestamp
-	15, // 3: minikms.v1.VaultListEntry.updated_at:type_name -> google.protobuf.Timestamp
+	18, // 2: minikms.v1.VaultListEntry.created_at:type_name -> google.protobuf.Timestamp
+	18, // 3: minikms.v1.VaultListEntry.updated_at:type_name -> google.protobuf.Timestamp
 	14, // 4: minikms.v1.VaultHistoryResponse.versions:type_name -> minikms.v1.VaultVersionEntry
-	15, // 5: minikms.v1.VaultVersionEntry.created_at:type_name -> google.protobuf.Timestamp
-	0,  // 6: minikms.v1.VaultService.Write:input_type -> minikms.v1.VaultWriteRequest
-	2,  // 7: minikms.v1.VaultService.Read:input_type -> minikms.v1.VaultReadRequest
-	4,  // 8: minikms.v1.VaultService.ReadVersion:input_type -> minikms.v1.VaultReadVersionRequest
-	5,  // 9: minikms.v1.VaultService.Delete:input_type -> minikms.v1.VaultDeleteRequest
-	7,  // 10: minikms.v1.VaultService.Destroy:input_type -> minikms.v1.VaultDestroyRequest
-	9,  // 11: minikms.v1.VaultService.List:input_type -> minikms.v1.VaultListRequest
-	12, // 12: minikms.v1.VaultService.History:input_type -> minikms.v1.VaultHistoryRequest
-	1,  // 13: minikms.v1.VaultService.Write:output_type -> minikms.v1.VaultWriteResponse
-	3,  // 14: minikms.v1.VaultService.Read:output_type -> minikms.v1.VaultReadResponse
-	3,  // 15: minikms.v1.VaultService.ReadVersion:output_type -> minikms.v1.VaultReadResponse
-	6,  // 16: minikms.v1.VaultService.Delete:output_type -> minikms.v1.VaultDeleteResponse
-	8,  // 17: minikms.v1.VaultService.Destroy:output_type -> minikms.v1.VaultDestroyResponse
-	10, // 18: minikms.v1.VaultService.List:output_type -> minikms.v1.VaultListResponse
-	13, // 19: minikms.v1.VaultService.History:output_type -> minikms.v1.VaultHistoryResponse
-	13, // [13:20] is the sub-list for method output_type
-	6,  // [6:13] is the sub-list for method input_type
-	6,  // [6:6] is the sub-list for extension type_name
-	6,  // [6:6] is the sub-list for extension extendee
-	0,  // [0:6] is the sub-list for field type_name
+	18, // 5: minikms.v1.VaultVersionEntry.created_at:type_name -> google.protobuf.Timestamp
+	17, // 6: minikms.v1.VaultBatchReadResponse.items:type_name -> minikms.v1.VaultBatchReadItem
+	3,  // 7: minikms.v1.VaultBatchReadItem.entry:type_name -> minikms.v1.VaultReadResponse
+	0,  // 8: minikms.v1.VaultService.Write:input_type -> minikms.v1.VaultWriteRequest
+	2,  // 9: minikms.v1.VaultService.Read:input_type -> minikms.v1.VaultReadRequest
+	4,  // 10: minikms.v1.VaultService.ReadVersion:input_type -> minikms.v1.VaultReadVersionRequest
+	5,  // 11: minikms.v1.VaultService.Delete:input_type -> minikms.v1.VaultDeleteRequest
+	7,  // 12: minikms.v1.VaultService.Destroy:input_type -> minikms.v1.VaultDestroyRequest
+	9,  // 13: minikms.v1.VaultService.List:input_type -> minikms.v1.VaultListRequest
+	12, // 14: minikms.v1.VaultService.History:input_type -> minikms.v1.VaultHistoryRequest
+	15, // 15: minikms.v1.VaultService.BatchRead:input_type -> minikms.v1.VaultBatchReadRequest
+	1,  // 16: minikms.v1.VaultService.Write:output_type -> minikms.v1.VaultWriteResponse
+	3,  // 17: minikms.v1.VaultService.Read:output_type -> minikms.v1.VaultReadResponse
+	3,  // 18: minikms.v1.VaultService.ReadVersion:output_type -> minikms.v1.VaultReadResponse
+	6,  // 19: minikms.v1.VaultService.Delete:output_type -> minikms.v1.VaultDeleteResponse
+	8,  // 20: minikms.v1.VaultService.Destroy:output_type -> minikms.v1.VaultDestroyResponse
+	10, // 21: minikms.v1.VaultService.List:output_type -> minikms.v1.VaultListResponse
+	13, // 22: minikms.v1.VaultService.History:output_type -> minikms.v1.VaultHistoryResponse
+	16, // 23: minikms.v1.VaultService.BatchRead:output_type -> minikms.v1.VaultBatchReadResponse
+	16, // [16:24] is the sub-list for method output_type
+	8,  // [8:16] is the sub-list for method input_type
+	8,  // [8:8] is the sub-list for extension type_name
+	8,  // [8:8] is the sub-list for extension extendee
+	0,  // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_api_proto_minikms_v1_vault_proto_init() }
@@ -1331,7 +1557,7 @@ func file_api_proto_minikms_v1_vault_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_proto_minikms_v1_vault_proto_rawDesc), len(file_api_proto_minikms_v1_vault_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   15,
+			NumMessages:   18,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

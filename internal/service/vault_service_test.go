@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,11 +30,13 @@ import (
 // --- Mock VaultStore ---
 
 type mockVaultStore struct {
-	mu       sync.RWMutex
-	entries  map[string]*store.VaultEntry // keyed by "orgID:scopeID:entryType:key:version"
-	orgCerts map[string]*pkistore.CertRecord
-	certs    map[string]*pkistore.CertRecord
-	wraps    map[string]*keys.OrgCAWrapRecord
+	mu         sync.RWMutex
+	entries    map[string]*store.VaultEntry // keyed by "orgID:scopeID:entryType:key:version"
+	orgCerts   map[string]*pkistore.CertRecord
+	certs      map[string]*pkistore.CertRecord
+	wraps      map[string]*keys.OrgCAWrapRecord
+	batchCalls int
+	wrapCalls  atomic.Int64
 }
 
 func newMockVaultStore() *mockVaultStore {
@@ -76,6 +79,7 @@ func (m *mockVaultStore) GetCertificateBySerialWithKey(_ context.Context, serial
 }
 
 func (m *mockVaultStore) GetOrgCAWrap(_ context.Context, orgID, memberID string) (*keys.OrgCAWrapRecord, error) {
+	m.wrapCalls.Add(1)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	rec, ok := m.wraps[orgID+":"+memberID]
@@ -116,6 +120,31 @@ func (m *mockVaultStore) GetLatestVaultEntry(_ context.Context, orgID, scopeID, 
 		}
 	}
 	return latest, nil
+}
+
+func (m *mockVaultStore) GetLatestVaultEntriesByKeys(_ context.Context, orgID, scopeID, entryType string, envTypeID *string, keys []string) ([]*store.VaultEntry, error) {
+	m.mu.Lock()
+	m.batchCalls++
+	m.mu.Unlock()
+	want := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		want[key] = struct{}{}
+	}
+	out := make([]*store.VaultEntry, 0, len(keys))
+	for _, key := range keys {
+		if _, ok := want[key]; !ok {
+			continue
+		}
+		delete(want, key)
+		entry, err := m.GetLatestVaultEntry(context.Background(), orgID, scopeID, entryType, key, envTypeID)
+		if err != nil {
+			return nil, err
+		}
+		if entry != nil {
+			out = append(out, entry)
+		}
+	}
+	return out, nil
 }
 
 func (m *mockVaultStore) GetVaultEntryVersion(_ context.Context, orgID, scopeID, entryType, key string, envTypeID *string, version int) (*store.VaultEntry, error) {
@@ -258,6 +287,7 @@ func (m *mockVaultStore) GetVaultEntryHistory(_ context.Context, orgID, scopeID,
 type vaultTestCtx struct {
 	vaultSvc       *VaultService
 	dekManager     *keys.AppDEKManager
+	dekStore       *testutil.MockDEKStore
 	sessionSvc     *SessionService
 	vaultStore     *mockVaultStore
 	certStore      *mockCertStore
@@ -302,7 +332,7 @@ func setupVaultTest(t *testing.T) *vaultTestCtx {
 	t.Helper()
 
 	// Setup KMS stack
-	_, orgKeyMgr, dekMgr, _, auditLogger, _, err := testutil.SetupTestKMSStack(testutil.TestRootKeyHex)
+	_, orgKeyMgr, dekMgr, dekStore, auditLogger, _, err := testutil.SetupTestKMSStack(testutil.TestRootKeyHex)
 	if err != nil {
 		t.Fatalf("SetupTestKMSStack: %v", err)
 	}
@@ -405,6 +435,7 @@ func setupVaultTest(t *testing.T) *vaultTestCtx {
 	return &vaultTestCtx{
 		vaultSvc:       vaultSvc,
 		dekManager:     dekMgr,
+		dekStore:       dekStore,
 		sessionSvc:     sessionSvc,
 		vaultStore:     vaultStore,
 		certStore:      certStore,

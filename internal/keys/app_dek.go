@@ -105,6 +105,88 @@ func (m *AppDEKManager) GetOrCreateDEK(ctx context.Context, orgID, appID string)
 	return dek, keyID, err
 }
 
+// dekBatchStore is the optional one-query lookup used by vault BatchRead.
+// Stores that do not implement it are read one id at a time.
+type dekBatchStore interface {
+	GetKeyVersions(ctx context.Context, orgID, appID string, ids []string) ([]*KeyVersionRecord, error)
+}
+
+// GetDEKsByVersion unwraps each distinct key version once.
+// A store error fails the call. A missing or mismatched version is reported
+// in the error map as ErrKeyVersionNotFound and is not a store failure.
+// Callers own the returned plaintext DEKs and must wipe them.
+func (m *AppDEKManager) GetDEKsByVersion(ctx context.Context, orgID, appID string, ids []string) (map[string][]byte, map[string]error, error) {
+	uniq := uniqueIDs(ids)
+	out := make(map[string][]byte, len(uniq))
+	errs := make(map[string]error, len(uniq))
+	if len(uniq) == 0 {
+		return out, errs, nil
+	}
+
+	records, err := m.loadKeyVersions(ctx, orgID, appID, uniq)
+	if err != nil {
+		return nil, nil, err
+	}
+	byID := make(map[string]*KeyVersionRecord, len(records))
+	for _, rec := range records {
+		if rec == nil || rec.ID == "" {
+			continue
+		}
+		byID[rec.ID] = rec
+	}
+	for _, id := range uniq {
+		rec := byID[id]
+		if rec == nil || rec.KeyType != "app_dek" || rec.OrgID != orgID || rec.AppID != appID {
+			errs[id] = ErrKeyVersionNotFound
+			continue
+		}
+		dek, decErr := m.decryptDEK(orgID, rec.EncryptedKey)
+		if decErr != nil {
+			errs[id] = fmt.Errorf("failed to decrypt key version: %w", decErr)
+			continue
+		}
+		out[id] = dek
+	}
+	return out, errs, nil
+}
+
+func (m *AppDEKManager) loadKeyVersions(ctx context.Context, orgID, appID string, ids []string) ([]*KeyVersionRecord, error) {
+	if batch, ok := m.store.(dekBatchStore); ok {
+		records, err := batch.GetKeyVersions(ctx, orgID, appID, ids)
+		if err != nil {
+			return nil, fmt.Errorf("failed to query key versions: %w", err)
+		}
+		return records, nil
+	}
+	records := make([]*KeyVersionRecord, 0, len(ids))
+	for _, id := range ids {
+		rec, err := m.store.GetKeyVersion(ctx, orgID, appID, id)
+		if err != nil {
+			return nil, fmt.Errorf("failed to query key version: %w", err)
+		}
+		if rec != nil {
+			records = append(records, rec)
+		}
+	}
+	return records, nil
+}
+
+func uniqueIDs(ids []string) []string {
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
 // GetDEKByVersion returns the existing DEK identified by keyVersionID after
 // verifying that it belongs to orgID and appID. This method never creates a
 // key and permits retired versions so historical ciphertext remains

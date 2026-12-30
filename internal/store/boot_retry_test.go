@@ -243,7 +243,7 @@ func TestOpenRedis_MalformedURLDoesNotRetry(t *testing.T) {
 func TestOpenPostgres_RefusedPortRetriesUntilDeadline(t *testing.T) {
 	assertRefusedRetries(t, func(ctx context.Context, port int, policy retryPolicy) error {
 		url := fmt.Sprintf("postgres://minikms_test@127.0.0.1:%d/minikms_test?sslmode=disable", port)
-		_, err := openPostgres(ctx, url, policy)
+		_, err := openPostgres(ctx, url, DefaultPoolSettings(), policy)
 		return err
 	}, "PostgreSQL")
 }

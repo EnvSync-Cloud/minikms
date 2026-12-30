@@ -70,6 +70,41 @@ func TestAllow_BurstThenRefill(t *testing.T) {
 	}
 }
 
+func TestAllowN_ChargesBatchAtomically(t *testing.T) {
+	clock := testLimiter(t, 10, 5)
+	ctx := context.Background()
+
+	ok, err := clock.limiter.AllowN(ctx, "caller", 3)
+	if err != nil || !ok {
+		t.Fatalf("first batch = %v, %v", ok, err)
+	}
+	ok, err = clock.limiter.AllowN(ctx, "caller", 3)
+	if err != nil || ok {
+		t.Fatalf("second batch = %v, %v", ok, err)
+	}
+	ok, err = clock.limiter.AllowN(ctx, "caller", 2)
+	if err != nil || !ok {
+		t.Fatalf("remaining batch = %v, %v", ok, err)
+	}
+	ok, err = clock.limiter.Allow(ctx, "caller")
+	if err != nil || ok {
+		t.Fatalf("follow-up allow = %v, %v", ok, err)
+	}
+}
+
+func TestAllowN_CostAboveBurstDoesNotConsume(t *testing.T) {
+	clock := testLimiter(t, 10, 5)
+	ctx := context.Background()
+	ok, err := clock.limiter.AllowN(ctx, "caller", 6)
+	if err != nil || ok {
+		t.Fatalf("over-burst = %v, %v", ok, err)
+	}
+	ok, err = clock.limiter.AllowN(ctx, "caller", 5)
+	if err != nil || !ok {
+		t.Fatalf("full burst after reject = %v, %v", ok, err)
+	}
+}
+
 func TestAllow_RejectDoesNotConsume(t *testing.T) {
 	clock := testLimiter(t, 10, 1)
 	ctx := context.Background()

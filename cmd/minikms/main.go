@@ -74,6 +74,15 @@ func main() {
 	if err := cfg.ValidateHybridKEM(); err != nil {
 		log.Fatalf("Failed to load config: %v", err)
 	}
+	if err := cfg.ValidateRateLimit(); err != nil {
+		log.Fatalf("Failed to load config: %v", err)
+	}
+	if err := cfg.ValidatePool(); err != nil {
+		log.Fatalf("Failed to load config: %v", err)
+	}
+	if err := cfg.ValidateUnixSocket(); err != nil {
+		log.Fatalf("Failed to load config: %v", err)
+	}
 	if !cfg.TLSEnabled && !cfg.MayServePlaintext() {
 		log.Fatalf("Refusing to start without TLS: set MINIKMS_TLS_ENABLED=true or MINIKMS_ALLOW_INSECURE=true for local development only")
 	}
@@ -92,7 +101,13 @@ func main() {
 	// Initialize stores. Each dependency gets its own BootRetryTimeout. A slow
 	// Postgres does not consume the Redis budget, and the first failed ping
 	// does not exit.
-	pgStore, err := store.OpenPostgres(ctx, cfg.DBUrl)
+	pgStore, err := store.OpenPostgresWithSettings(ctx, cfg.DBUrl, store.PoolSettings{
+		MaxConns:         int32(cfg.DBPoolMax),
+		MinConns:         int32(cfg.DBPoolMin),
+		StatementTimeout: time.Duration(cfg.DBStatementTimeoutMS) * time.Millisecond,
+		IdleInTxTimeout:  time.Duration(cfg.DBIdleInTxTimeoutMS) * time.Millisecond,
+		ApplicationName:  "minikms",
+	})
 	if err != nil {
 		log.Fatalf("Failed to connect to PostgreSQL: %v", err)
 	}
@@ -247,7 +262,8 @@ func main() {
 	if mode != dpop.ModeOff {
 		proofs.Keyfunc = dpop.NewJWKS(cfg.DPoPJWKSURL).Keyfunc
 	}
-	opts = append(opts, intercept.ServerOptionsWithDPoP(auth.NewJWTValidator(pgStore), limiter, proofs, cfg.MayServePlaintext())...)
+	opts = append(opts, intercept.ServerOptionsWithDPoP(auth.NewJWTValidator(pgStore), limiter, proofs, cfg.MayServePlaintext(), cfg.RateLimitBatchAccounting)...)
+	opts = append(opts, grpcadapter.LocalTransportOptions()...)
 
 	grpcServer := grpc.NewServer(opts...)
 
@@ -267,10 +283,18 @@ func main() {
 		reflection.Register(grpcServer)
 	}
 
-	// Start listening
-	listener, err := net.Listen("tcp", cfg.GRPCAddr)
+	// TCP stays the default listener. MINIKMS_UNIX_SOCKET adds a second listener
+	// on the same server. An empty path does not open a socket.
+	tcpLn, extra, err := listen(cfg)
 	if err != nil {
-		log.Fatalf("Failed to listen on %s: %v", cfg.GRPCAddr, err)
+		log.Fatalf("Failed to listen: %v", err)
+	}
+	for _, ln := range extra {
+		go func(ln net.Listener) {
+			if err := grpcServer.Serve(ln); err != nil {
+				log.Fatalf("gRPC unix socket server failed: %v", err)
+			}
+		}(ln)
 	}
 
 	// Graceful shutdown
@@ -284,8 +308,12 @@ func main() {
 		cancel()
 	}()
 
-	log.Printf("miniKMS gRPC server starting on %s (TLS: %v)", cfg.GRPCAddr, cfg.TLSEnabled)
-	if err := grpcServer.Serve(listener); err != nil {
+	if cfg.UnixSocket != "" {
+		log.Printf("miniKMS gRPC server starting on %s and unix://%s (TLS: %v)", cfg.GRPCAddr, cfg.UnixSocket, cfg.TLSEnabled)
+	} else {
+		log.Printf("miniKMS gRPC server starting on %s (TLS: %v)", cfg.GRPCAddr, cfg.TLSEnabled)
+	}
+	if err := grpcServer.Serve(tcpLn); err != nil {
 		log.Fatalf("gRPC server failed: %v", err)
 	}
 }

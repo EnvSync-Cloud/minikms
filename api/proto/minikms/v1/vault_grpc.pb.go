@@ -26,6 +26,7 @@ const (
 	VaultService_Destroy_FullMethodName     = "/minikms.v1.VaultService/Destroy"
 	VaultService_List_FullMethodName        = "/minikms.v1.VaultService/List"
 	VaultService_History_FullMethodName     = "/minikms.v1.VaultService/History"
+	VaultService_BatchRead_FullMethodName   = "/minikms.v1.VaultService/BatchRead"
 )
 
 // VaultServiceClient is the client API for VaultService service.
@@ -51,6 +52,14 @@ type VaultServiceClient interface {
 	List(ctx context.Context, in *VaultListRequest, opts ...grpc.CallOption) (*VaultListResponse, error)
 	// History returns the version history of a vault entry.
 	History(ctx context.Context, in *VaultHistoryRequest, opts ...grpc.CallOption) (*VaultHistoryResponse, error)
+	// BatchRead fetches the latest live version of many keys in one RPC.
+	// The session is checked once. org_id must match the session organization.
+	// scope_id (app), entry_type, and env_type_id apply to every key, so a key
+	// that belongs to another org, app, or env is not returned.
+	// Per-key failures set error_code on that item and do not fail the RPC.
+	// Those errors never include another tenant's ciphertext or identifiers.
+	// At most 200 keys. Read, ReadVersion, and List are unchanged.
+	BatchRead(ctx context.Context, in *VaultBatchReadRequest, opts ...grpc.CallOption) (*VaultBatchReadResponse, error)
 }
 
 type vaultServiceClient struct {
@@ -131,6 +140,16 @@ func (c *vaultServiceClient) History(ctx context.Context, in *VaultHistoryReques
 	return out, nil
 }
 
+func (c *vaultServiceClient) BatchRead(ctx context.Context, in *VaultBatchReadRequest, opts ...grpc.CallOption) (*VaultBatchReadResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(VaultBatchReadResponse)
+	err := c.cc.Invoke(ctx, VaultService_BatchRead_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // VaultServiceServer is the server API for VaultService service.
 // All implementations must embed UnimplementedVaultServiceServer
 // for forward compatibility.
@@ -154,6 +173,14 @@ type VaultServiceServer interface {
 	List(context.Context, *VaultListRequest) (*VaultListResponse, error)
 	// History returns the version history of a vault entry.
 	History(context.Context, *VaultHistoryRequest) (*VaultHistoryResponse, error)
+	// BatchRead fetches the latest live version of many keys in one RPC.
+	// The session is checked once. org_id must match the session organization.
+	// scope_id (app), entry_type, and env_type_id apply to every key, so a key
+	// that belongs to another org, app, or env is not returned.
+	// Per-key failures set error_code on that item and do not fail the RPC.
+	// Those errors never include another tenant's ciphertext or identifiers.
+	// At most 200 keys. Read, ReadVersion, and List are unchanged.
+	BatchRead(context.Context, *VaultBatchReadRequest) (*VaultBatchReadResponse, error)
 	mustEmbedUnimplementedVaultServiceServer()
 }
 
@@ -184,6 +211,9 @@ func (UnimplementedVaultServiceServer) List(context.Context, *VaultListRequest) 
 }
 func (UnimplementedVaultServiceServer) History(context.Context, *VaultHistoryRequest) (*VaultHistoryResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method History not implemented")
+}
+func (UnimplementedVaultServiceServer) BatchRead(context.Context, *VaultBatchReadRequest) (*VaultBatchReadResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method BatchRead not implemented")
 }
 func (UnimplementedVaultServiceServer) mustEmbedUnimplementedVaultServiceServer() {}
 func (UnimplementedVaultServiceServer) testEmbeddedByValue()                      {}
@@ -332,6 +362,24 @@ func _VaultService_History_Handler(srv interface{}, ctx context.Context, dec fun
 	return interceptor(ctx, in, info, handler)
 }
 
+func _VaultService_BatchRead_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(VaultBatchReadRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(VaultServiceServer).BatchRead(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: VaultService_BatchRead_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(VaultServiceServer).BatchRead(ctx, req.(*VaultBatchReadRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // VaultService_ServiceDesc is the grpc.ServiceDesc for VaultService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -366,6 +414,10 @@ var VaultService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "History",
 			Handler:    _VaultService_History_Handler,
+		},
+		{
+			MethodName: "BatchRead",
+			Handler:    _VaultService_BatchRead_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

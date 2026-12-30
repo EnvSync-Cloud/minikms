@@ -2,13 +2,16 @@ package config
 
 import (
 	"fmt"
+	"path/filepath"
 
 	"github.com/kelseyhightower/envconfig"
 )
 
 // Config holds all miniKMS configuration loaded from environment variables.
 type Config struct {
-	GRPCAddr       string `envconfig:"MINIKMS_GRPC_ADDR" default:"0.0.0.0:50051"`
+	GRPCAddr string `envconfig:"MINIKMS_GRPC_ADDR" default:"0.0.0.0:50051"`
+	// UnixSocket is an optional additional listener. Empty keeps TCP only.
+	UnixSocket     string `envconfig:"MINIKMS_UNIX_SOCKET"`
 	DBUrl          string `envconfig:"MINIKMS_DB_URL" required:"true"`
 	RedisURL       string `envconfig:"MINIKMS_REDIS_URL" required:"true"`
 	RootKey        string `envconfig:"MINIKMS_ROOT_KEY"`
@@ -35,8 +38,22 @@ type Config struct {
 	// Rate limiting. PerSecond is the sustained refill. Burst is the bucket
 	// capacity. A cold bucket starts full, so a quiet caller may use Burst
 	// immediately and then continues at PerSecond.
-	RateLimitPerSecond int `envconfig:"MINIKMS_RATE_LIMIT_PER_SECOND" default:"100"`
-	RateLimitBurst     int `envconfig:"MINIKMS_RATE_LIMIT_BURST" default:"200"`
+	// Defaults stay 100/s and burst 200. A co-located API that still fans out
+	// one RPC per key can exhaust that burst; raise the two values, or call
+	// Vault.BatchRead. BatchAccounting applies only to Vault.BatchRead:
+	// "rpc" (default) spends one token per RPC, "keys" spends one token per key
+	// (capped at 200). In keys mode the burst must cover the batch size.
+	RateLimitPerSecond       int    `envconfig:"MINIKMS_RATE_LIMIT_PER_SECOND" default:"100"`
+	RateLimitBurst           int    `envconfig:"MINIKMS_RATE_LIMIT_BURST" default:"200"`
+	RateLimitBatchAccounting string `envconfig:"MINIKMS_RATE_LIMIT_BATCH_ACCOUNTING" default:"rpc"`
+
+	// Postgres pool. Max 20 and min 5 match the previous hardcoded pool.
+	// Statement and idle-in-transaction timeouts are milliseconds. 0 disables
+	// that timeout. A value already set on MINIKMS_DB_URL is left as-is.
+	DBPoolMax            int `envconfig:"MINIKMS_DB_POOL_MAX" default:"20"`
+	DBPoolMin            int `envconfig:"MINIKMS_DB_POOL_MIN" default:"5"`
+	DBStatementTimeoutMS int `envconfig:"MINIKMS_DB_STATEMENT_TIMEOUT_MS" default:"30000"`
+	DBIdleInTxTimeoutMS  int `envconfig:"MINIKMS_DB_IDLE_IN_TX_TIMEOUT_MS" default:"60000"`
 
 	// Key rotation
 	MaxEncryptionsPerKey int64 `envconfig:"MINIKMS_MAX_ENCRYPTIONS_PER_KEY" default:"1073741824"` // 2^30
@@ -107,6 +124,44 @@ func (c Config) ValidateDPoP() error {
 // HybridWritesEnabled reports whether new vault and member wraps use X-Wing.
 func (c Config) HybridWritesEnabled() bool {
 	return c.HybridKEMMode == "on"
+}
+
+// ValidateRateLimit rejects a non-positive bucket or an unknown batch mode.
+func (c Config) ValidateRateLimit() error {
+	if c.RateLimitPerSecond <= 0 || c.RateLimitBurst <= 0 {
+		return fmt.Errorf("MINIKMS_RATE_LIMIT_PER_SECOND and MINIKMS_RATE_LIMIT_BURST must be positive")
+	}
+	switch c.RateLimitBatchAccounting {
+	case "", "rpc", "keys":
+		return nil
+	default:
+		return fmt.Errorf("MINIKMS_RATE_LIMIT_BATCH_ACCOUNTING must be rpc or keys")
+	}
+}
+
+// ValidatePool rejects a pool that cannot open or a negative timeout.
+func (c Config) ValidatePool() error {
+	if c.DBPoolMin <= 0 || c.DBPoolMax <= 0 || c.DBPoolMin > c.DBPoolMax || c.DBPoolMax > 1024 {
+		return fmt.Errorf("MINIKMS_DB_POOL_MIN and MINIKMS_DB_POOL_MAX must be positive, min <= max, and max <= 1024")
+	}
+	if c.DBStatementTimeoutMS < 0 || c.DBStatementTimeoutMS > 3_600_000 {
+		return fmt.Errorf("MINIKMS_DB_STATEMENT_TIMEOUT_MS must be between 0 and 3600000")
+	}
+	if c.DBIdleInTxTimeoutMS < 0 || c.DBIdleInTxTimeoutMS > 3_600_000 {
+		return fmt.Errorf("MINIKMS_DB_IDLE_IN_TX_TIMEOUT_MS must be between 0 and 3600000")
+	}
+	return nil
+}
+
+// ValidateUnixSocket allows an empty path. A set path must be absolute.
+func (c Config) ValidateUnixSocket() error {
+	if c.UnixSocket == "" {
+		return nil
+	}
+	if !filepath.IsAbs(c.UnixSocket) {
+		return fmt.Errorf("MINIKMS_UNIX_SOCKET must be an absolute path")
+	}
+	return nil
 }
 
 // ValidateHybridKEM rejects an unknown MINIKMS_HYBRID_KEM_MODE value.
