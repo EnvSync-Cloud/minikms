@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/envsync-cloud/minikms/internal/audit"
@@ -19,9 +20,10 @@ import (
 
 // MockDEKStore is an in-memory implementation of keys.DEKStore for testing.
 type MockDEKStore struct {
-	mu      sync.RWMutex
-	records map[string]*keys.KeyVersionRecord // keyed by "orgID:appID"
-	byID    map[string]*keys.KeyVersionRecord // keyed by ID
+	mu         sync.RWMutex
+	records    map[string]*keys.KeyVersionRecord // keyed by "orgID:appID"
+	byID       map[string]*keys.KeyVersionRecord // keyed by ID
+	batchCalls atomic.Int64
 }
 
 func NewMockDEKStore() *MockDEKStore {
@@ -59,6 +61,28 @@ func (m *MockDEKStore) GetKeyVersion(_ context.Context, orgID, appID, keyVersion
 	copy(cpKey, rec.EncryptedKey)
 	cp.EncryptedKey = cpKey
 	return &cp, nil
+}
+
+// GetKeyVersions loads every requested id that belongs to orgID and appID.
+// BatchCalls counts invocations so tests can prove a batch is one lookup.
+func (m *MockDEKStore) GetKeyVersions(ctx context.Context, orgID, appID string, ids []string) ([]*keys.KeyVersionRecord, error) {
+	m.batchCalls.Add(1)
+	var out []*keys.KeyVersionRecord
+	for _, id := range ids {
+		rec, err := m.GetKeyVersion(ctx, orgID, appID, id)
+		if err != nil {
+			return nil, err
+		}
+		if rec != nil {
+			out = append(out, rec)
+		}
+	}
+	return out, nil
+}
+
+// BatchCalls reports how many GetKeyVersions calls this store has served.
+func (m *MockDEKStore) BatchCalls() int64 {
+	return m.batchCalls.Load()
 }
 
 func (m *MockDEKStore) CreateKeyVersion(_ context.Context, record *keys.KeyVersionRecord) error {
@@ -631,6 +655,7 @@ func (m *MockPKICertStore) GetCertRevocationEntry(_ context.Context, serial stri
 type MockOrgCAWrapStore struct {
 	mu    sync.RWMutex
 	wraps map[string]*keys.OrgCAWrapRecord // keyed by "orgID:memberID"
+	gets  atomic.Int64
 }
 
 func NewMockOrgCAWrapStore() *MockOrgCAWrapStore {
@@ -651,7 +676,12 @@ func (m *MockOrgCAWrapStore) StoreOrgCAWrap(_ context.Context, record *keys.OrgC
 	return nil
 }
 
+func (m *MockOrgCAWrapStore) GetCalls() int64 {
+	return m.gets.Load()
+}
+
 func (m *MockOrgCAWrapStore) GetOrgCAWrap(_ context.Context, orgID, memberID string) (*keys.OrgCAWrapRecord, error) {
+	m.gets.Add(1)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	key := orgID + ":" + memberID

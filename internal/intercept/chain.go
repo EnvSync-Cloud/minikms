@@ -22,6 +22,15 @@ import (
 	"github.com/envsync-cloud/minikms/internal/auth"
 	"github.com/envsync-cloud/minikms/internal/authn"
 	"github.com/envsync-cloud/minikms/internal/dpop"
+	"github.com/envsync-cloud/minikms/internal/service"
+)
+
+// BatchAccountingRPC charges one token per RPC, including Vault.BatchRead.
+// BatchAccountingKeys charges one token per key in Vault.BatchRead, capped at
+// service.MaxVaultBatchReadKeys. Other methods still cost one token.
+const (
+	BatchAccountingRPC  = "rpc"
+	BatchAccountingKeys = "keys"
 )
 
 // TokenValidator is the session check performed for protected RPCs.
@@ -43,13 +52,18 @@ func ServerOptions(validator TokenValidator, limiter Limiter) []grpc.ServerOptio
 }
 
 // ServerOptionsWithDPoP installs the forwarded-proof check after session auth.
-// A nil checker leaves session auth unchanged.
-func ServerOptionsWithDPoP(validator TokenValidator, limiter Limiter, proofs *dpop.Checker, allowPlaintextBootstrap bool) []grpc.ServerOption {
+// A nil checker leaves session auth unchanged. batchAccounting is rpc or keys.
+// An empty value charges one token per RPC.
+func ServerOptionsWithDPoP(validator TokenValidator, limiter Limiter, proofs *dpop.Checker, allowPlaintextBootstrap bool, batchAccounting string) []grpc.ServerOption {
+	if batchAccounting != BatchAccountingKeys {
+		batchAccounting = BatchAccountingRPC
+	}
 	return serverOptions(&chain{
 		validator:               validator,
 		limiter:                 limiter,
 		proofs:                  proofs,
 		allowPlaintextBootstrap: allowPlaintextBootstrap,
+		batchAccounting:         batchAccounting,
 	})
 }
 
@@ -71,6 +85,14 @@ type chain struct {
 	proofs                  *dpop.Checker
 	serviceClientCN         string
 	allowPlaintextBootstrap bool
+	batchAccounting         string
+}
+
+// batchLimiter spends more than one token in a single Redis update.
+// *ratelimit.RateLimiter implements it. Limiters that only implement Allow
+// cannot charge a multi-key batch; that call fails closed.
+type batchLimiter interface {
+	AllowN(ctx context.Context, key string, n int) (bool, error)
 }
 
 // bearerClaims accepts auth.Claims (org_id) and session tokens (org).
@@ -153,17 +175,42 @@ func (c *chain) authorize(ctx context.Context, fullMethod string) (context.Conte
 }
 
 func (c *chain) rateUnary(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-	if err := c.allow(ctx, info.FullMethod); err != nil {
+	if err := c.allow(ctx, info.FullMethod, c.requestCost(info.FullMethod, req)); err != nil {
 		return nil, err
 	}
 	return handler(ctx, req)
 }
 
 func (c *chain) rateStream(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-	if err := c.allow(ss.Context(), info.FullMethod); err != nil {
+	if err := c.allow(ss.Context(), info.FullMethod, 1); err != nil {
 		return err
 	}
 	return handler(srv, ss)
+}
+
+// requestCost is 1 for every RPC unless batch accounting is "keys" and the
+// call is Vault.BatchRead. The charge is capped at MaxVaultBatchReadKeys so
+// an oversized batch is rejected by the handler as InvalidArgument instead of
+// being stuck behind a cost the bucket can never pay.
+func (c *chain) requestCost(fullMethod string, req any) int {
+	if c == nil || c.batchAccounting != BatchAccountingKeys {
+		return 1
+	}
+	if fullMethod != pb.VaultService_BatchRead_FullMethodName {
+		return 1
+	}
+	batch, ok := req.(*pb.VaultBatchReadRequest)
+	if !ok {
+		return 1
+	}
+	n := len(batch.GetKeys())
+	if n < 1 {
+		return 1
+	}
+	if n > service.MaxVaultBatchReadKeys {
+		return service.MaxVaultBatchReadKeys
+	}
+	return n
 }
 
 func (c *chain) authenticate(ctx context.Context, fullMethod string) (context.Context, error) {
@@ -290,11 +337,24 @@ func parseBearerClaims(raw string) (*bearerClaims, error) {
 	return claims, nil
 }
 
-func (c *chain) allow(ctx context.Context, fullMethod string) error {
+func (c *chain) allow(ctx context.Context, fullMethod string, cost int) error {
 	if c.limiter == nil {
 		return status.Error(codes.Unavailable, "rate limiter unavailable")
 	}
-	allowed, err := c.limiter.Allow(ctx, rateKey(ctx))
+	if cost < 1 {
+		cost = 1
+	}
+	var (
+		allowed bool
+		err     error
+	)
+	if cost == 1 {
+		allowed, err = c.limiter.Allow(ctx, rateKey(ctx))
+	} else if limiter, ok := c.limiter.(batchLimiter); ok {
+		allowed, err = limiter.AllowN(ctx, rateKey(ctx), cost)
+	} else {
+		return status.Error(codes.Unavailable, "rate limiter unavailable")
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return status.FromContextError(err).Err()

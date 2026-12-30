@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"log"
 
 	pb "github.com/envsync-cloud/minikms/api/proto/minikms/v1"
@@ -120,6 +121,41 @@ func (a *VaultAdapter) Read(ctx context.Context, req *pb.VaultReadRequest) (*pb.
 	}
 
 	return vaultReadResponseToProto(resp), nil
+}
+
+func (a *VaultAdapter) BatchRead(ctx context.Context, req *pb.VaultBatchReadRequest) (*pb.VaultBatchReadResponse, error) {
+	token, err := extractSessionToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := machineBinding(ctx, req.GetScopeId(), req.GetEnvTypeId()); err != nil {
+		return nil, err
+	}
+
+	var envTypeID *string
+	if req.GetEnvTypeId() != "" {
+		envID := req.GetEnvTypeId()
+		envTypeID = &envID
+	}
+
+	resp, err := a.vaultSvc.BatchRead(ctx, token, &service.VaultBatchReadRequest{
+		OrgID:             req.GetOrgId(),
+		ScopeID:           req.GetScopeId(),
+		EntryType:         req.GetEntryType(),
+		EnvTypeID:         envTypeID,
+		Keys:              append([]string(nil), req.GetKeys()...),
+		ClientSideDecrypt: req.GetClientSideDecrypt(),
+	})
+	if err != nil {
+		log.Printf("vault batch read failed org=%s scope=%s type=%s keys=%d: %v", req.GetOrgId(), req.GetScopeId(), req.GetEntryType(), len(req.GetKeys()), err)
+		return nil, toStatusError(err)
+	}
+
+	items := make([]*pb.VaultBatchReadItem, len(resp.Items))
+	for i := range resp.Items {
+		items[i] = batchItemToProto(resp.Items[i])
+	}
+	return &pb.VaultBatchReadResponse{Items: items}, nil
 }
 
 func (a *VaultAdapter) ReadVersion(ctx context.Context, req *pb.VaultReadVersionRequest) (*pb.VaultReadResponse, error) {
@@ -291,6 +327,28 @@ func (a *VaultAdapter) History(ctx context.Context, req *pb.VaultHistoryRequest)
 	}
 
 	return &pb.VaultHistoryResponse{Versions: versions}, nil
+}
+
+func batchItemToProto(item service.VaultBatchReadItem) *pb.VaultBatchReadItem {
+	out := &pb.VaultBatchReadItem{Key: item.Key}
+	if item.Err != nil {
+		out.ErrorCode = string(service.ErrorInternal)
+		out.ErrorMessage = "internal server error"
+		var domainErr *service.DomainError
+		if errors.As(item.Err, &domainErr) {
+			if domainErr.Kind != "" {
+				out.ErrorCode = string(domainErr.Kind)
+			}
+			if domainErr.PublicMessage != "" {
+				out.ErrorMessage = domainErr.PublicMessage
+			}
+		}
+		return out
+	}
+	if item.Entry != nil {
+		out.Entry = vaultReadResponseToProto(item.Entry)
+	}
+	return out
 }
 
 // vaultReadResponseToProto converts internal VaultReadResponse to protobuf.

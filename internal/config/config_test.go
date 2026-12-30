@@ -45,6 +45,27 @@ func TestLoad_Defaults(t *testing.T) {
 	if cfg.RateLimitBurst != 200 {
 		t.Errorf("RateLimitBurst = %d, want 200", cfg.RateLimitBurst)
 	}
+	if cfg.RateLimitBatchAccounting != "rpc" {
+		t.Errorf("RateLimitBatchAccounting = %q, want rpc", cfg.RateLimitBatchAccounting)
+	}
+	if cfg.UnixSocket != "" {
+		t.Errorf("UnixSocket = %q, want empty", cfg.UnixSocket)
+	}
+	if cfg.DBPoolMax != 20 || cfg.DBPoolMin != 5 {
+		t.Errorf("pool = %d/%d, want 20/5", cfg.DBPoolMax, cfg.DBPoolMin)
+	}
+	if cfg.DBStatementTimeoutMS != 30000 || cfg.DBIdleInTxTimeoutMS != 60000 {
+		t.Errorf("timeouts = %d/%d", cfg.DBStatementTimeoutMS, cfg.DBIdleInTxTimeoutMS)
+	}
+	if err := cfg.ValidateRateLimit(); err != nil {
+		t.Errorf("ValidateRateLimit: %v", err)
+	}
+	if err := cfg.ValidatePool(); err != nil {
+		t.Errorf("ValidatePool: %v", err)
+	}
+	if err := cfg.ValidateUnixSocket(); err != nil {
+		t.Errorf("ValidateUnixSocket: %v", err)
+	}
 	if cfg.MaxEncryptionsPerKey != 1073741824 {
 		t.Errorf("MaxEncryptionsPerKey = %d, want 1073741824", cfg.MaxEncryptionsPerKey)
 	}
@@ -101,6 +122,12 @@ func TestLoad_CustomValues(t *testing.T) {
 	t.Setenv("MINIKMS_TLS_CA_FILE", "/path/to/ca.pem")
 	t.Setenv("MINIKMS_RATE_LIMIT_PER_SECOND", "50")
 	t.Setenv("MINIKMS_RATE_LIMIT_BURST", "100")
+	t.Setenv("MINIKMS_RATE_LIMIT_BATCH_ACCOUNTING", "keys")
+	t.Setenv("MINIKMS_UNIX_SOCKET", "/var/run/minikms/minikms.sock")
+	t.Setenv("MINIKMS_DB_POOL_MAX", "16")
+	t.Setenv("MINIKMS_DB_POOL_MIN", "2")
+	t.Setenv("MINIKMS_DB_STATEMENT_TIMEOUT_MS", "0")
+	t.Setenv("MINIKMS_DB_IDLE_IN_TX_TIMEOUT_MS", "15000")
 	t.Setenv("MINIKMS_MAX_ENCRYPTIONS_PER_KEY", "500000")
 	t.Setenv("MINIKMS_HKDF_SALT", "custom-salt")
 	t.Setenv("MINIKMS_SHAMIR_TOTAL_SHARES", "7")
@@ -140,6 +167,21 @@ func TestLoad_CustomValues(t *testing.T) {
 	}
 	if cfg.RateLimitPerSecond != 50 {
 		t.Errorf("RateLimitPerSecond = %d, want 50", cfg.RateLimitPerSecond)
+	}
+	if cfg.RateLimitBurst != 100 {
+		t.Errorf("RateLimitBurst = %d, want 100", cfg.RateLimitBurst)
+	}
+	if cfg.RateLimitBatchAccounting != "keys" {
+		t.Errorf("RateLimitBatchAccounting = %q", cfg.RateLimitBatchAccounting)
+	}
+	if cfg.UnixSocket != "/var/run/minikms/minikms.sock" {
+		t.Errorf("UnixSocket = %q", cfg.UnixSocket)
+	}
+	if cfg.DBPoolMax != 16 || cfg.DBPoolMin != 2 || cfg.DBStatementTimeoutMS != 0 || cfg.DBIdleInTxTimeoutMS != 15000 {
+		t.Errorf("pool config = %+v", cfg)
+	}
+	if err := cfg.ValidatePool(); err != nil {
+		t.Errorf("ValidatePool: %v", err)
 	}
 	if cfg.MaxEncryptionsPerKey != 500000 {
 		t.Errorf("MaxEncryptionsPerKey = %d, want 500000", cfg.MaxEncryptionsPerKey)

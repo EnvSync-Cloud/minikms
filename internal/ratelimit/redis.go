@@ -32,6 +32,10 @@ local key = KEYS[1]
 local rate = tonumber(ARGV[1])
 local capacity = tonumber(ARGV[2])
 local ttl_ms = tonumber(ARGV[3])
+local cost = tonumber(ARGV[4])
+if cost == nil or cost < 1 then
+  cost = 1
+end
 
 local clock = redis.call('TIME')
 local now_ms = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
@@ -58,8 +62,9 @@ else
 end
 
 local allowed = 0
-if tokens >= 1 then
-  tokens = tokens - 1
+-- A cost above capacity can never succeed. Do not consume tokens.
+if cost <= capacity and tokens >= cost then
+  tokens = tokens - cost
   allowed = 1
 end
 
@@ -82,11 +87,21 @@ func NewRateLimiter(client *redis.Client, maxPerSec, burstLimit int) *RateLimite
 
 // Allow reports whether one call from key may proceed.
 func (r *RateLimiter) Allow(ctx context.Context, key string) (bool, error) {
+	return r.AllowN(ctx, key, 1)
+}
+
+// AllowN reports whether cost tokens are available. cost is atomic: a rejected
+// call consumes nothing. cost above the burst capacity is always rejected.
+// Vault BatchRead uses this when MINIKMS_RATE_LIMIT_BATCH_ACCOUNTING=keys.
+func (r *RateLimiter) AllowN(ctx context.Context, key string, cost int) (bool, error) {
 	if r == nil || r.client == nil || r.maxPerSec <= 0 || r.burstLimit <= 0 {
 		return false, fmt.Errorf("rate limit is not configured")
 	}
+	if cost < 1 {
+		return false, fmt.Errorf("rate limit cost must be positive")
+	}
 	ttl := tokenTTL(r.maxPerSec, r.burstLimit)
-	result, err := r.script.Run(ctx, r.client, []string{keyPrefix + key}, r.maxPerSec, r.burstLimit, ttl.Milliseconds()).Int()
+	result, err := r.script.Run(ctx, r.client, []string{keyPrefix + key}, r.maxPerSec, r.burstLimit, ttl.Milliseconds(), cost).Int()
 	if err != nil {
 		return false, fmt.Errorf("rate limit check failed: %w", err)
 	}

@@ -76,13 +76,18 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 // OpenPostgres connects to Postgres, retrying ping failures for BootRetryTimeout.
 // A malformed connection string fails immediately.
 func OpenPostgres(ctx context.Context, connString string) (*PostgresStore, error) {
-	return openPostgres(ctx, connString, defaultBootRetryPolicy())
+	return OpenPostgresWithSettings(ctx, connString, DefaultPoolSettings())
 }
 
-func openPostgres(ctx context.Context, connString string, policy retryPolicy) (*PostgresStore, error) {
+// OpenPostgresWithSettings is OpenPostgres with an explicit pool size and timeouts.
+func OpenPostgresWithSettings(ctx context.Context, connString string, settings PoolSettings) (*PostgresStore, error) {
+	return openPostgres(ctx, connString, settings, defaultBootRetryPolicy())
+}
+
+func openPostgres(ctx context.Context, connString string, settings PoolSettings, policy retryPolicy) (*PostgresStore, error) {
 	var opened *PostgresStore
 	err := retry(ctx, "PostgreSQL", policy, func(ctx context.Context) error {
-		store, err := NewPostgresStore(ctx, connString)
+		store, err := newPostgresStore(ctx, connString, settings)
 		if err != nil {
 			return err
 		}

@@ -128,7 +128,15 @@ All configuration is via environment variables:
 | `MINIKMS_TLS_CA_FILE` | Required if TLS | — | Client CA PEM. Required whenever `MINIKMS_TLS_ENABLED=true` (mTLS) |
 | `MINIKMS_DB_URL` | Yes | — | PostgreSQL connection string |
 | `MINIKMS_REDIS_URL` | Yes | — | Redis connection string (DEK caching) |
-| `MINIKMS_GRPC_ADDR` | No | `0.0.0.0:50051` | gRPC listen address |
+| `MINIKMS_GRPC_ADDR` | No | `0.0.0.0:50051` | gRPC listen address. Always bound |
+| `MINIKMS_UNIX_SOCKET` | No | empty | Optional Unix socket listener in addition to TCP. Absolute path. Empty keeps TCP only. Socket mode is `0660` |
+| `MINIKMS_DB_POOL_MAX` | No | `20` | Postgres pool max connections |
+| `MINIKMS_DB_POOL_MIN` | No | `5` | Postgres pool min connections |
+| `MINIKMS_DB_STATEMENT_TIMEOUT_MS` | No | `30000` | Per-statement timeout. `0` disables it. A value already in `MINIKMS_DB_URL` wins |
+| `MINIKMS_DB_IDLE_IN_TX_TIMEOUT_MS` | No | `60000` | Idle-in-transaction timeout. `0` disables it |
+| `MINIKMS_RATE_LIMIT_PER_SECOND` | No | `100` | Sustained token refill per principal |
+| `MINIKMS_RATE_LIMIT_BURST` | No | `200` | Token bucket capacity. A cold bucket starts full |
+| `MINIKMS_RATE_LIMIT_BATCH_ACCOUNTING` | No | `rpc` | `rpc` charges `Vault.BatchRead` one token. `keys` charges one token per key, capped at 200 |
 | `MINIKMS_HKDF_SALT` | No | `envsync-minikms-v1` | HKDF salt for key derivation |
 | `MINIKMS_TLS_ENABLED` | No | `false` | Enable mTLS for gRPC. Startup refuses to listen when this is false unless `MINIKMS_ALLOW_INSECURE=true` |
 | `MINIKMS_ALLOW_INSECURE` | No | `false` | Local-development opt-in for a plaintext listener. Do not set this in production |
@@ -136,6 +144,18 @@ All configuration is via environment variables:
 | `MINIKMS_REFLECTION_ENABLED` | No | `false` | Register gRPC server reflection. Off unless set to true |
 | `MINIKMS_TLS_CERT` | Required if TLS | — | TLS certificate file path |
 | `MINIKMS_TLS_KEY` | Required if TLS | — | TLS private key file path |
+
+### Vault BatchRead and single-pod traffic
+
+`VaultService.BatchRead` returns the latest live value of up to 200 keys that share one organization, app (`scope_id`), entry type, and env. The session is checked once and must belong to `org_id`. Each item is either a `VaultReadResponse` or a per-key `error_code` (`not_found`, `failed_precondition`, `invalid_argument`, `internal`). One missing key does not fail the RPC and does not reveal another tenant's data. `Read`, `ReadVersion`, and `List` are unchanged.
+
+Keys that share a DEK are unwrapped once per batch. The org CA unwrap is also once per batch.
+
+The default rate limit remains 100 requests/second with a burst of 200. That burst can reject a co-located API that still calls `Read` once per key. Prefer `BatchRead` (one token in the default `rpc` accounting). Set `MINIKMS_RATE_LIMIT_BATCH_ACCOUNTING=keys` when a batch must spend one token per key; the burst then has to be at least the batch size. Raise `MINIKMS_RATE_LIMIT_PER_SECOND` and `MINIKMS_RATE_LIMIT_BURST` for a trusted single-pod deployment instead of turning the limiter off.
+
+`MINIKMS_UNIX_SOCKET` adds a Unix listener beside TCP so a co-located client can dial `unix:///…` . TCP on `MINIKMS_GRPC_ADDR` stays up. mTLS rules are unchanged. The gRPC server allows keepalive pings every 10 seconds without an open stream, pings idle connections every 20 seconds, and caps concurrent streams at 4096 per connection.
+
+Postgres uses pgx prepared-statement caching. Hot vault reads use `idx_vault_entries_live_key_version` from `migrations/011_vault_read_indexes.sql`.
 
 Exactly one of `MINIKMS_SESSION_SIGNING_KEY` and
 `MINIKMS_SESSION_SIGNING_KEY_FILE` must be configured. All miniKMS replicas must

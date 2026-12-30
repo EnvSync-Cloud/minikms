@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -156,15 +157,40 @@ type PostgresStore struct {
 	pool *pgxpool.Pool
 }
 
-// NewPostgresStore creates a new PostgresStore with a connection pool.
+// PoolSettings tunes the miniKMS Postgres pool.
+// Zero StatementTimeout or IdleInTxTimeout leaves that server setting alone
+// unless the connection string already sets it.
+type PoolSettings struct {
+	MaxConns         int32
+	MinConns         int32
+	StatementTimeout time.Duration
+	IdleInTxTimeout  time.Duration
+	ApplicationName  string
+}
+
+// DefaultPoolSettings matches the historical hardcoded pool (20 max, 5 min)
+// and adds a 30s statement timeout plus a 60s idle-in-transaction timeout.
+func DefaultPoolSettings() PoolSettings {
+	return PoolSettings{
+		MaxConns:         20,
+		MinConns:         5,
+		StatementTimeout: 30 * time.Second,
+		IdleInTxTimeout:  60 * time.Second,
+		ApplicationName:  "minikms",
+	}
+}
+
+// NewPostgresStore creates a new PostgresStore with DefaultPoolSettings.
 func NewPostgresStore(ctx context.Context, connString string) (*PostgresStore, error) {
+	return newPostgresStore(ctx, connString, DefaultPoolSettings())
+}
+
+func newPostgresStore(ctx context.Context, connString string, settings PoolSettings) (*PostgresStore, error) {
 	config, err := pgxpool.ParseConfig(connString)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse DB config: %w", err)
 	}
-
-	config.MaxConns = 20
-	config.MinConns = 5
+	applyPoolSettings(config, settings)
 	config.MaxConnLifetime = 30 * time.Minute
 	config.MaxConnIdleTime = 5 * time.Minute
 	// An unset connect_timeout otherwise becomes pgx's 2 minute dial. An
@@ -194,6 +220,46 @@ func NewPostgresStore(ctx context.Context, connString string) (*PostgresStore, e
 // Close closes the connection pool.
 func (s *PostgresStore) Close() {
 	s.pool.Close()
+}
+
+// applyPoolSettings sets pool size, prepared-statement caching, and session
+// timeouts. A runtime parameter already present on the parsed URL is kept.
+func applyPoolSettings(config *pgxpool.Config, settings PoolSettings) {
+	if settings.MaxConns <= 0 {
+		settings.MaxConns = DefaultPoolSettings().MaxConns
+	}
+	if settings.MinConns <= 0 {
+		settings.MinConns = DefaultPoolSettings().MinConns
+	}
+	if settings.MinConns > settings.MaxConns {
+		settings.MinConns = settings.MaxConns
+	}
+	config.MaxConns = settings.MaxConns
+	config.MinConns = settings.MinConns
+	// Cache the prepared statement for each hot query on the connection.
+	// pgx's default is already this mode; set it so a zero config cannot fall
+	// through to the simple protocol.
+	config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheStatement
+	if config.ConnConfig.RuntimeParams == nil {
+		config.ConnConfig.RuntimeParams = map[string]string{}
+	}
+	if settings.ApplicationName != "" {
+		if _, ok := config.ConnConfig.RuntimeParams["application_name"]; !ok {
+			config.ConnConfig.RuntimeParams["application_name"] = settings.ApplicationName
+		}
+	}
+	setDurationParam(config, "statement_timeout", settings.StatementTimeout)
+	setDurationParam(config, "idle_in_transaction_session_timeout", settings.IdleInTxTimeout)
+}
+
+func setDurationParam(config *pgxpool.Config, name string, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	if _, ok := config.ConnConfig.RuntimeParams[name]; ok {
+		return
+	}
+	config.ConnConfig.RuntimeParams[name] = strconv.FormatInt(d.Milliseconds(), 10)
 }
 
 // --- DEKStore interface implementation ---
@@ -239,6 +305,34 @@ func (s *PostgresStore) GetKeyVersion(ctx context.Context, orgID, appID, keyVers
 		return nil, err
 	}
 	return &r, nil
+}
+
+// GetKeyVersions loads many DEK rows in one query. The org and app predicates
+// stay in the SQL so a caller cannot read another tenant's key by guessing an id.
+func (s *PostgresStore) GetKeyVersions(ctx context.Context, orgID, appID string, ids []string) ([]*keys.KeyVersionRecord, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx,
+		`SELECT id, org_id, app_id, key_type, version, encrypted_key, encryption_count, max_encryptions, status
+		 FROM key_versions
+		 WHERE id = ANY($1) AND org_id = $2 AND app_id = $3 AND key_type = 'app_dek'`,
+		ids, orgID, appID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var records []*keys.KeyVersionRecord
+	for rows.Next() {
+		var r keys.KeyVersionRecord
+		if err := rows.Scan(&r.ID, &r.OrgID, &r.AppID, &r.KeyType, &r.Version,
+			&r.EncryptedKey, &r.EncryptionCount, &r.MaxEncryptions, &r.Status); err != nil {
+			return nil, err
+		}
+		records = append(records, &r)
+	}
+	return records, rows.Err()
 }
 
 func (s *PostgresStore) CreateKeyVersion(ctx context.Context, record *keys.KeyVersionRecord) error {
@@ -1088,6 +1182,45 @@ func (s *PostgresStore) GetLatestVaultEntry(ctx context.Context, orgID, scopeID,
 		return nil, err
 	}
 	return &e, nil
+}
+
+// GetLatestVaultEntriesByKeys returns the latest live version of each requested key.
+// One statement covers the whole batch. Missing keys are omitted.
+func (s *PostgresStore) GetLatestVaultEntriesByKeys(ctx context.Context, orgID, scopeID, entryType string, envTypeID *string, keys []string) ([]*VaultEntry, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	query := `SELECT DISTINCT ON (key)
+			id, org_id, scope_id, entry_type, key, env_type_id, encrypted_value,
+			key_version_id, version, created_at, deleted_at, destroyed, created_by
+		 FROM vault_entries
+		 WHERE org_id = $1 AND scope_id = $2 AND entry_type = $3 AND key = ANY($4)
+		   AND destroyed = FALSE AND deleted_at IS NULL`
+	args := []any{orgID, scopeID, entryType, keys}
+	if envTypeID != nil {
+		query += ` AND env_type_id = $5`
+		args = append(args, *envTypeID)
+	} else {
+		query += ` AND env_type_id IS NULL`
+	}
+	query += ` ORDER BY key, version DESC`
+
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var entries []*VaultEntry
+	for rows.Next() {
+		var e VaultEntry
+		if err := rows.Scan(&e.ID, &e.OrgID, &e.ScopeID, &e.EntryType, &e.Key, &e.EnvTypeID,
+			&e.EncryptedValue, &e.KeyVersionID, &e.Version, &e.CreatedAt, &e.DeletedAt, &e.Destroyed, &e.CreatedBy); err != nil {
+			return nil, err
+		}
+		entries = append(entries, &e)
+	}
+	return entries, rows.Err()
 }
 
 // GetVaultEntryVersion returns a specific version of a vault entry.
